@@ -1,0 +1,369 @@
+---
+title: "Restore API"
+description: "Complete API reference for the Velero Restore custom resource, including all spec and status fields with types and descriptions."
+---
+
+The `Restore` custom resource represents a request to apply the contents of a Velero `Backup` to a target Kubernetes cluster. Once created, the Velero server immediately begins the restore process.
+
+- **API Group:** `velero.io/v1`
+- **Kind:** `Restore`
+- **Scope:** Namespaced (must be in the Velero server namespace)
+
+## Minimal Example
+
+```yaml
+apiVersion: velero.io/v1
+kind: Restore
+metadata:
+  name: my-restore
+  namespace: velero
+spec:
+  backupName: my-backup
+```
+
+## Full Example
+
+```yaml
+apiVersion: velero.io/v1
+kind: Restore
+metadata:
+  name: production-restore
+  namespace: velero
+spec:
+  backupName: production-backup-20260101
+  includedNamespaces:
+    - production
+  excludedNamespaces:
+    - kube-system
+  includedResources:
+    - deployments
+    - services
+    - configmaps
+    - persistentvolumeclaims
+  excludedResources:
+    - storageclasses.storage.k8s.io
+  namespaceMapping:
+    production: production-dr
+  labelSelector:
+    matchLabels:
+      app: my-app
+  restorePVs: true
+  preserveNodePorts: false
+  includeClusterResources: true
+  existingResourcePolicy: update
+  itemOperationTimeout: 4h
+  restoreStatus:
+    includedResources:
+      - workflows.argoproj.io
+    excludedResources: []
+  resourceModifier:
+    kind: ConfigMap
+    name: image-registry-rewrite
+  hooks:
+    resources:
+      - name: post-restore-init
+        includedNamespaces:
+          - production-dr
+        includedResources:
+          - pods
+        labelSelector:
+          matchLabels:
+            app: database
+        postHooks:
+          - init:
+              initContainers:
+                - name: restore-init
+                  image: alpine:3.18
+                  command: ["/bin/sh", "-c", "echo restored > /data/restored.txt"]
+                  volumeMounts:
+                    - mountPath: /data
+                      name: data-volume
+              timeout: 5m
+          - exec:
+              container: database
+              command: ["/bin/bash", "-c", "psql < /backup/dump.sql"]
+              waitTimeout: 5m
+              execTimeout: 10m
+              onError: Continue
+  uploaderConfig:
+    writeSparseFiles: true
+    parallelFilesDownload: 4
+```
+
+## Spec Fields
+
+<ParamField body="backupName" type="string">
+  The name of the `Backup` resource to restore from. Either `backupName` or `scheduleName` must be specified.
+</ParamField>
+
+<ParamField body="scheduleName" type="string">
+  The name of a `Schedule` resource. If specified and `backupName` is empty, Velero restores from the most recent successful backup created by that schedule.
+</ParamField>
+
+<ParamField body="includedNamespaces" type="[]string">
+  Namespaces to include in the restore. Accepts glob patterns (`*`, `?`, `[abc]`). If empty, all namespaces from the backup are included.
+</ParamField>
+
+<ParamField body="excludedNamespaces" type="[]string">
+  Namespaces to exclude from the restore. Accepts glob patterns. Takes precedence over `includedNamespaces`.
+</ParamField>
+
+<ParamField body="includedResources" type="[]string">
+  Resource type names to include. May be short names, full names, or group-qualified names. If empty, all resources in the backup are included.
+</ParamField>
+
+<ParamField body="excludedResources" type="[]string">
+  Resource type names to exclude. Takes precedence over `includedResources`.
+</ParamField>
+
+<ParamField body="namespaceMapping" type="map[string]string">
+  A map of source namespace names to target namespace names. Resources from the source namespace are restored into the target namespace. Any source namespace not in the map is restored into a namespace with the same name.
+
+  ```yaml
+  namespaceMapping:
+    old-namespace: new-namespace
+    production: production-dr
+  ```
+</ParamField>
+
+<ParamField body="labelSelector" type="*metav1.LabelSelector">
+  A Kubernetes label selector. Only objects matching this selector are included in the restore. Cannot be used together with `orLabelSelectors`.
+</ParamField>
+
+<ParamField body="orLabelSelectors" type="[]*metav1.LabelSelector">
+  A list of label selectors joined by OR logic. An object matching any one selector is included. Cannot be used together with `labelSelector`.
+</ParamField>
+
+<ParamField body="restorePVs" type="*bool">
+  Whether to restore PersistentVolumes from cloud snapshots. If `true`, Velero restores PVs from the snapshots taken during backup. If `false`, PVs are not restored from snapshots.
+</ParamField>
+
+<ParamField body="preserveNodePorts" type="*bool">
+  Whether to preserve the original `nodePort` values from the backup when restoring Services. Useful for maintaining consistent external port numbers after restore.
+</ParamField>
+
+<ParamField body="includeClusterResources" type="*bool">
+  Whether to include cluster-scoped resources. `true` includes all cluster-scoped resources (subject to include/exclude filters). `false` includes none. `null` (unset) defaults to `true`.
+</ParamField>
+
+<ParamField body="existingResourcePolicy" type="PolicyType">
+  How to handle resources that already exist in the target cluster.
+
+  | Value | Behavior |
+  |---|---|
+  | `none` (default) | Skip restoring resources that already exist |
+  | `update` | Attempt to patch changed resources that already exist |
+</ParamField>
+
+<ParamField body="restoreStatus" type="*RestoreStatusSpec">
+  Controls which resources have their `status` subresource restored in addition to their spec. By default, no resource status fields are restored.
+
+  <Expandable title="RestoreStatusSpec fields">
+    <ParamField body="includedResources" type="[]string">
+      Resource types whose status should be restored. If empty, no resources have their status restored.
+    </ParamField>
+    <ParamField body="excludedResources" type="[]string">
+      Resource types excluded from status restore.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="itemOperationTimeout" type="metav1.Duration">
+  How long to wait for asynchronous `RestoreItemAction` operations to complete. Defaults to `4h`.
+</ParamField>
+
+<ParamField body="resourceModifier" type="*corev1.TypedLocalObjectReference">
+  A reference to a ConfigMap containing JSON patch rules to apply to resources before they are restored. Useful for rewriting image registry URLs, resource names, or other fields at restore time.
+</ParamField>
+
+<ParamField body="hooks" type="RestoreHooks">
+  Post-restore hooks to execute during or after restoring pods.
+
+  <Expandable title="RestoreHooks fields">
+    <ParamField body="resources" type="[]RestoreResourceHookSpec">
+      An array of hook specifications.
+
+      <Expandable title="RestoreResourceHookSpec fields">
+        <ParamField body="name" type="string" required>
+          Name of this hook, used in restore logs.
+        </ParamField>
+        <ParamField body="includedNamespaces" type="[]string">
+          Namespaces this hook applies to.
+        </ParamField>
+        <ParamField body="excludedNamespaces" type="[]string">
+          Namespaces this hook does not apply to.
+        </ParamField>
+        <ParamField body="includedResources" type="[]string">
+          Resources this hook applies to. Only `pods` is currently supported.
+        </ParamField>
+        <ParamField body="excludedResources" type="[]string">
+          Resources this hook does not apply to.
+        </ParamField>
+        <ParamField body="labelSelector" type="*metav1.LabelSelector">
+          Filters resources to those matching this selector.
+        </ParamField>
+        <ParamField body="postHooks" type="[]RestoreResourceHook">
+          Hooks to execute during or after restoring a resource. Both `init` and `exec` hook types are supported.
+        </ParamField>
+      </Expandable>
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="uploaderConfig" type="*UploaderConfigForRestore">
+  Configuration for the file-system restore downloader.
+
+  <Expandable title="UploaderConfigForRestore fields">
+    <ParamField body="writeSparseFiles" type="*bool">
+      Whether to write restored files as sparse files, which can save disk space for files with large empty regions.
+    </ParamField>
+    <ParamField body="parallelFilesDownload" type="int">
+      Number of files to download in parallel during file-system restore.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+### Init Hook Fields
+
+Add init containers to restored pods before the main workload starts:
+
+```yaml
+postHooks:
+  - init:
+      initContainers:
+        - name: restore-helper
+          image: alpine:3.18
+          command: ["/bin/sh", "-c", "restore-data.sh"]
+          volumeMounts:
+            - mountPath: /data
+              name: data-volume
+      timeout: 5m
+```
+
+<ParamField body="initContainers" type="[]runtime.RawExtension" required>
+  A list of init container specs (standard Kubernetes container spec format) to prepend to the pod's init container list on restore.
+</ParamField>
+
+<ParamField body="timeout" type="metav1.Duration">
+  Maximum time to wait for the init containers to complete.
+</ParamField>
+
+### Exec Hook Fields
+
+Execute a command in a restored pod's container:
+
+```yaml
+postHooks:
+  - exec:
+      container: app
+      command: ["/bin/sh", "-c", "migrate.sh"]
+      waitTimeout: 5m
+      execTimeout: 2m
+      onError: Continue
+      waitForReady: true
+```
+
+<ParamField body="container" type="string">
+  Container to execute the command in. Defaults to the first container in the pod.
+</ParamField>
+
+<ParamField body="command" type="[]string" required>
+  The command and arguments to execute.
+</ParamField>
+
+<ParamField body="waitTimeout" type="metav1.Duration">
+  Maximum time to wait for the container to become Running (or Ready if `waitForReady` is set) before attempting execution.
+</ParamField>
+
+<ParamField body="execTimeout" type="metav1.Duration">
+  Maximum time to wait for the command to finish executing. Defaults to `30s`.
+</ParamField>
+
+<ParamField body="onError" type="HookErrorMode">
+  How to handle an error. `Fail` stops further hook execution and marks the restore as `PartiallyFailed`. `Continue` logs the error and proceeds. Defaults to `Continue`.
+</ParamField>
+
+<ParamField body="waitForReady" type="*bool">
+  If `true`, wait for the container to be in `Ready` state (rather than just `Running`) before executing the command.
+</ParamField>
+
+## Status Fields
+
+<ResponseField name="phase" type="RestorePhase">
+  The current lifecycle phase of the restore.
+
+  | Value | Description |
+  |---|---|
+  | `New` | Created but not yet processed |
+  | `FailedValidation` | Failed controller validation; will not run |
+  | `InProgress` | Currently executing |
+  | `WaitingForPluginOperations` | Resources restored; async plugin operations still running |
+  | `WaitingForPluginOperationsPartiallyFailed` | Same as above but with partial failures |
+  | `Finalizing` | Async operations complete; finalizing wrap-up tasks |
+  | `FinalizingPartiallyFailed` | Same as above but with partial failures |
+  | `Completed` | Finished successfully with no errors |
+  | `PartiallyFailed` | Completed but with 1+ errors on individual items |
+  | `Failed` | Unable to execute; see `failureReason` |
+</ResponseField>
+
+<ResponseField name="startTimestamp" type="*metav1.Time">
+  When Velero started processing the restore.
+</ResponseField>
+
+<ResponseField name="completionTimestamp" type="*metav1.Time">
+  When the restore finished processing (recorded even for failed restores).
+</ResponseField>
+
+<ResponseField name="warnings" type="int">
+  Count of warning messages generated during restore. Full warnings are stored in object storage.
+</ResponseField>
+
+<ResponseField name="errors" type="int">
+  Count of error messages generated during restore. Full errors are stored in object storage.
+</ResponseField>
+
+<ResponseField name="failureReason" type="string">
+  An error message if the entire restore failed to execute.
+</ResponseField>
+
+<ResponseField name="validationErrors" type="[]string">
+  Validation errors encountered before restore execution began.
+</ResponseField>
+
+<ResponseField name="restoreItemOperationsAttempted" type="int">
+  Total number of async RestoreItemAction operations attempted.
+</ResponseField>
+
+<ResponseField name="restoreItemOperationsCompleted" type="int">
+  Total number of async RestoreItemAction operations successfully completed.
+</ResponseField>
+
+<ResponseField name="restoreItemOperationsFailed" type="int">
+  Total number of async RestoreItemAction operations that ended with an error.
+</ResponseField>
+
+<ResponseField name="progress" type="*RestoreProgress">
+  Best-effort progress information updated during restore execution.
+
+  <Expandable title="RestoreProgress fields">
+    <ResponseField name="totalItems" type="int">
+      Total number of items to be restored (may change during execution as plugins return additional items).
+    </ResponseField>
+    <ResponseField name="itemsRestored" type="int">
+      Number of items successfully restored so far.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="hookStatus" type="*HookStatus">
+  Aggregate hook execution status.
+
+  <Expandable title="HookStatus fields">
+    <ResponseField name="hooksAttempted" type="int">
+      Total number of hooks attempted (both successful and failed).
+    </ResponseField>
+    <ResponseField name="hooksFailed" type="int">
+      Total number of hooks that ended with an error.
+    </ResponseField>
+  </Expandable>
+</ResponseField>

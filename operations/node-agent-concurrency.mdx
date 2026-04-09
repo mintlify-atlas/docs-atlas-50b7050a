@@ -1,0 +1,201 @@
+---
+title: "Node Agent Concurrency"
+description: "Configure how many concurrent backup and restore operations the Velero node-agent daemonset runs per node, including global and per-node limits."
+---
+
+The Velero `node-agent` is a daemonset that runs on every eligible node in your cluster. It handles the concrete work of file system backups and restores (using the Kopia or Restic uploader) and CSI snapshot data movement.
+
+Depending on data size, file complexity, and available node resources (CPU, memory, network bandwidth), these tasks can be long-running and resource-intensive. Concurrency configuration controls how many of these tasks can run simultaneously on a single node.
+
+## Why concurrency matters
+
+<CardGroup cols={2}>
+  <Card title="Too low" icon="snail">
+    Backups and restores take longer than necessary because tasks queue behind one another even when the node has spare capacity.
+  </Card>
+  <Card title="Too high" icon="triangle-exclamation">
+    Nodes become resource-saturated, leading to time lag, task hangs, or OOM kills of node-agent pods.
+  </Card>
+</CardGroup>
+
+Set concurrency based on the resources available on your nodes and the expected data profile of your backups.
+
+## How concurrency is configured
+
+Concurrency is configured through a Kubernetes ConfigMap that the node-agent reads at startup. You create this ConfigMap manually in the same namespace where Velero is installed.
+
+<Note>
+If you run multiple Velero instances in different namespaces, create one ConfigMap per namespace. Each ConfigMap applies only to the node-agent in its namespace.
+</Note>
+
+The ConfigMap name is passed to the node-agent via the `--node-agent-configmap` server argument. You can set this during installation:
+
+```bash
+velero install --node-agent-configmap=<ConfigMap-Name>
+```
+
+Or add it to an existing node-agent daemonset:
+
+```bash
+kubectl edit ds node-agent -n velero
+```
+
+Then add the argument under `spec.template.spec.containers`:
+
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+      - args:
+        - --node-agent-configmap=<ConfigMap-Name>
+```
+
+<Warning>
+Node-agent reads concurrency configuration only at startup. After creating or editing the ConfigMap, you must restart the node-agent daemonset for changes to take effect.
+</Warning>
+
+## Global concurrency
+
+The `globalConfig` field in `loadConcurrency` sets the concurrent task limit that applies to all nodes unless a per-node override is defined.
+
+- Minimum value: `1` (no concurrency — one task at a time per node)
+- No maximum — but set based on actual node capacity
+- Default if not specified or invalid: `1`
+
+## Per-node concurrency
+
+Per-node overrides let you assign different concurrency limits to specific nodes or groups of nodes, selected by label. Per-node values take precedence over the global setting.
+
+Per-node configuration uses `perNodeConfig`, which is a list of `RuledConfigs`. Each entry matches nodes using a label selector and specifies the concurrency number for those nodes.
+
+**Example rules:**
+
+```text
+nodeSelector: kubernetes.io/hostname=node1; number: 3
+nodeSelector: beta.kubernetes.io/instance-type=Standard_B4ms; number: 5
+```
+
+- The first rule assigns a concurrency of `3` to the node named `node1`.
+- The second rule assigns a concurrency of `5` to all nodes with instance type `Standard_B4ms`.
+
+**Conflict resolution:** If a node matches multiple rules, the smallest (most conservative) number is applied.
+
+<Note>
+At least one node must carry the label referenced in a rule. Rules matching no nodes have no effect.
+</Note>
+
+## Prepare queue length
+
+When parallelism across available nodes is much lower than the total number of volumes to back up or restore, intermediate Kubernetes objects (PVCs, VolumeSnapshots, VolumeSnapshotContents, DataUpload/DataDownload CRs) accumulate unnecessarily, consuming cluster resources.
+
+The `prepareQueueLength` setting caps how many `DataUpload`, `DataDownload`, `PodVolumeBackup`, or `PodVolumeRestore` CRs may exist in preparation phases (`Accepted`, `Prepared`) without being actively processed.
+
+## ConfigMap reference
+
+The `loadConcurrency` and `prepareQueueLength` fields live in the same ConfigMap. Here is a complete example:
+
+```json
+{
+    "loadConcurrency": {
+        "globalConfig": 2,
+        "perNodeConfig": [
+            {
+                "nodeSelector": {
+                    "matchLabels": {
+                        "kubernetes.io/hostname": "node1"
+                    }
+                },
+                "number": 3
+            },
+            {
+                "nodeSelector": {
+                    "matchLabels": {
+                        "beta.kubernetes.io/instance-type": "Standard_B4ms"
+                    }
+                },
+                "number": 5
+            }
+        ]
+    },
+    "prepareQueueLength": 10
+}
+```
+
+In this configuration:
+- All nodes default to a concurrency of `2`.
+- `node1` is limited to `3` concurrent tasks.
+- Nodes of instance type `Standard_B4ms` are limited to `5` concurrent tasks.
+- No more than `10` CRs may be in the preparation queue at once.
+
+## Creating and applying the ConfigMap
+
+<Steps>
+  <Step title="Save the configuration to a file">
+    Create a JSON file (for example, `node-agent-config.json`) with your desired settings.
+
+    ```json
+    {
+        "loadConcurrency": {
+            "globalConfig": 2,
+            "perNodeConfig": [
+                {
+                    "nodeSelector": {
+                        "matchLabels": {
+                            "kubernetes.io/hostname": "node1"
+                        }
+                    },
+                    "number": 3
+                }
+            ]
+        },
+        "prepareQueueLength": 10
+    }
+    ```
+  </Step>
+  <Step title="Create the ConfigMap in the Velero namespace">
+    ```bash
+    kubectl create cm node-agent-config -n velero --from-file=node-agent-config.json
+    ```
+  </Step>
+  <Step title="Reference the ConfigMap in the node-agent daemonset">
+    If you did not set `--node-agent-configmap` during installation, edit the daemonset:
+
+    ```bash
+    kubectl edit ds node-agent -n velero
+    ```
+
+    Add the argument under `spec.template.spec.containers[*].args`:
+
+    ```yaml
+    spec:
+      template:
+        spec:
+          containers:
+          - args:
+            - --node-agent-configmap=node-agent-config
+    ```
+  </Step>
+  <Step title="Restart node-agent to apply the configuration">
+    ```bash
+    kubectl rollout restart daemonset/node-agent -n velero
+    ```
+  </Step>
+</Steps>
+
+## When to adjust concurrency
+
+<AccordionGroup>
+  <Accordion title="Backups are slower than expected">
+    If nodes have available CPU and memory headroom during backups, the default concurrency of `1` may be causing unnecessary queuing. Increase `globalConfig` to `2` or `3` and monitor resource utilization before raising it further.
+  </Accordion>
+  <Accordion title="Node-agent pods are OOM killed or tasks hang">
+    Concurrency is too high for the available resources. Reduce `globalConfig` and consider using `perNodeConfig` to assign lower limits on memory-constrained nodes.
+  </Accordion>
+  <Accordion title="High-memory nodes and low-memory nodes in the same cluster">
+    Use `perNodeConfig` to assign higher concurrency to high-memory nodes and lower concurrency to smaller nodes, rather than using a single global value that fits only the smallest node.
+  </Accordion>
+  <Accordion title="Intermediate objects accumulating during large backups">
+    If you observe many `DataUpload` or `PodVolumeBackup` CRs stuck in `Accepted` or `Prepared` phases, set `prepareQueueLength` to constrain the number of in-flight preparation objects and reduce unnecessary resource usage.
+  </Accordion>
+</AccordionGroup>

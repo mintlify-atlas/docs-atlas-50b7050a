@@ -1,0 +1,83 @@
+---
+title: "Supported Providers"
+description: "Browse maintainer-supported and community-supported storage provider plugins for Velero."
+---
+
+Velero uses a plugin system to integrate with a variety of object storage and block storage platforms. Anyone can implement a plugin to add compatibility with additional providers without modifying the Velero codebase.
+
+## Plugin architecture
+
+Each storage provider plugin ships as a container image that is injected into the Velero deployment via an init container. Plugins implement one or both of two interfaces:
+
+- **Object Store** — reads and writes backup data to an object storage bucket.
+- **Volume Snapshotter** — creates and restores volume snapshots using a cloud provider's native snapshot API.
+
+To add a plugin to a running Velero installation:
+
+```bash
+velero plugin add <registry/image:version>
+```
+
+To list currently installed plugins:
+
+```bash
+velero plugin get
+```
+
+## Maintainer-supported plugins
+
+The following plugins are developed and maintained by the Velero project maintainers.
+
+| Provider | Object store | Volume snapshotter | Plugin repo | Setup instructions |
+|---|---|---|---|---|
+| [Amazon Web Services](https://aws.amazon.com) | AWS S3 | AWS EBS | [velero-plugin-for-aws](https://github.com/vmware-tanzu/velero-plugin-for-aws) | [AWS setup](https://github.com/vmware-tanzu/velero-plugin-for-aws#setup) |
+| [Google Cloud Platform](https://cloud.google.com) | Google Cloud Storage | Google Compute Engine Disks | [velero-plugin-for-gcp](https://github.com/vmware-tanzu/velero-plugin-for-gcp) | [GCP setup](https://github.com/vmware-tanzu/velero-plugin-for-gcp#setup) |
+| [Microsoft Azure](https://azure.microsoft.com) | Azure Blob Storage | Azure Managed Disks | [velero-plugin-for-microsoft-azure](https://github.com/vmware-tanzu/velero-plugin-for-microsoft-azure) | [Azure setup](https://github.com/vmware-tanzu/velero-plugin-for-microsoft-azure#setup) |
+| [VMware vSphere](https://www.vmware.com/products/vsphere.html) | — | vSphere Volumes | [velero-plugin-for-vsphere](https://github.com/vmware-tanzu/velero-plugin-for-vsphere) | [vSphere setup](https://github.com/vmware-tanzu/velero-plugin-for-vsphere#velero-plugin-for-vsphere-installation-and-configuration-details) |
+
+For questions or issues with maintainer-supported plugins, reach out via [#velero on Kubernetes Slack](https://kubernetes.slack.com/messages/velero) or [GitHub Issues](https://github.com/vmware-tanzu/velero/issues).
+
+### Backup storage location and volume snapshot location parameters
+
+Each maintainer plugin documents its available configuration parameters separately:
+
+- **AWS**: [BackupStorageLocation](https://github.com/vmware-tanzu/velero-plugin-for-aws/blob/main/backupstoragelocation.md) · [VolumeSnapshotLocation](https://github.com/vmware-tanzu/velero-plugin-for-aws/blob/main/volumesnapshotlocation.md)
+- **GCP**: [BackupStorageLocation](https://github.com/vmware-tanzu/velero-plugin-for-gcp/blob/main/backupstoragelocation.md) · [VolumeSnapshotLocation](https://github.com/vmware-tanzu/velero-plugin-for-gcp/blob/main/volumesnapshotlocation.md)
+- **Azure**: [BackupStorageLocation](https://github.com/vmware-tanzu/velero-plugin-for-microsoft-azure/blob/main/backupstoragelocation.md) · [VolumeSnapshotLocation](https://github.com/vmware-tanzu/velero-plugin-for-microsoft-azure/blob/main/volumesnapshotlocation.md)
+
+## Community-supported plugins
+
+The following plugins are developed and maintained by the community. The Velero maintainers do not regularly test these plugins.
+
+| Provider | Object store | Volume snapshotter | Documentation | Contact |
+|---|---|---|---|---|
+| [AlibabaCloud](https://www.alibabacloud.com/) | Alibaba Cloud OSS | Alibaba Cloud | [velero-plugin](https://github.com/AliyunContainerService/velero-plugin) | [GitHub Issues](https://github.com/AliyunContainerService/velero-plugin/issues) |
+| [DigitalOcean](https://www.digitalocean.com/) | DigitalOcean Object Storage | DigitalOcean Volumes Block Storage | [ark-plugin-digitalocean](https://github.com/StackPointCloud/ark-plugin-digitalocean) | — |
+| [Hewlett Packard](https://www.hpe.com/us/en/storage.html) | — | HPE Storage | [velero-plugin](https://github.com/hpe-storage/velero-plugin) | [HPE Dev Slack](https://slack.hpedev.io/) · [GitHub Issues](https://github.com/hpe-storage/velero-plugin/issues) |
+| [HuaweiCloud](https://www.huaweicloud.com) | HuaweiCloud OBS | — | [velero-plugin-for-huaweicloud](https://github.com/setoru/velero-plugin-for-huaweicloud) | [GitHub Issues](https://github.com/setoru/velero-plugin-for-huaweicloud/issues) |
+| [OpenEBS](https://openebs.io/) | — | OpenEBS CStor Volume | [velero-plugin](https://github.com/openebs/velero-plugin) | [OpenEBS Slack](https://openebs-community.slack.com/) · [GitHub Issues](https://github.com/openebs/velero-plugin/issues) |
+| [OpenStack](https://www.openstack.org/) | Swift | Cinder | [velero-plugin-for-openstack](https://github.com/Lirt/velero-plugin-for-openstack) | [GitHub Issues](https://github.com/Lirt/velero-plugin-for-openstack/issues) |
+| [Portworx](https://portworx.com/) | — | Portworx Volume | [Documentation](https://docs.portworx.com/scheduler/kubernetes/ark.html) | [Portworx Slack](https://portworx.slack.com/messages/px-k8s) · [GitHub Issues](https://github.com/portworx/ark-plugin/issues) |
+| [Storj](https://storj.io) | Storj Object Storage | — | [velero-plugin](https://github.com/storj-thirdparty/velero-plugin) | [GitHub Issues](https://github.com/storj-thirdparty/velero-plugin/issues) |
+
+## S3-compatible object store providers
+
+Velero's AWS plugin uses the [AWS Go SDK](https://github.com/aws/aws-sdk-go-v2) to connect to the S3 API. Several third-party providers implement a compatible S3 API and have been reported to work with Velero:
+
+- [IBM Cloud](https://velero.io/docs/main/contributions/ibm-config/)
+- [Oracle Cloud](https://velero.io/docs/main/contributions/oracle-config/)
+- [Minio](https://velero.io/docs/main/contributions/minio/)
+- [DigitalOcean](https://github.com/StackPointCloud/ark-plugin-digitalocean)
+- [NooBaa](http://www.noobaa.com/)
+- [Tencent Cloud](https://velero.io/docs/main/contributions/tencent-config/)
+- Ceph RADOS v12.2.7
+- Quobyte
+- [Cloudian HyperStore](https://www.cloudian.com/)
+
+<Note>
+  S3-compatible providers are not regularly tested by the Velero team. Some providers, like Quobyte, may require a different [signature algorithm version](https://github.com/vmware-tanzu/velero-plugin-for-aws/blob/main/backupstoragelocation.md).
+</Note>
+
+## Providers without native volume snapshot support
+
+If no volume snapshot plugin exists for your storage provider, Velero can fall back to [File System Backup](https://velero.io/docs/main/file-system-backup/) to take application-consistent volume backups by copying data directly from the pod filesystem.

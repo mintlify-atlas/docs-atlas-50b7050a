@@ -1,0 +1,296 @@
+---
+title: "BackupStorageLocation API"
+description: "Complete API reference for the Velero BackupStorageLocation and VolumeSnapshotLocation custom resources, including all spec and status fields."
+---
+
+Velero uses two custom resources to define where backup data and volume snapshots are stored:
+
+- **`BackupStorageLocation`** (BSL) — defines where backup tarballs, logs, and metadata are stored in an object storage bucket.
+- **`VolumeSnapshotLocation`** (VSL) — defines where volume snapshots are stored using a cloud provider's native snapshot API.
+
+## BackupStorageLocation
+
+- **API Group:** `velero.io/v1`
+- **Kind:** `BackupStorageLocation`
+- **Short name:** `bsl`
+- **Scope:** Namespaced (must be in the Velero server namespace)
+
+### Minimal Example
+
+```yaml
+apiVersion: velero.io/v1
+kind: BackupStorageLocation
+metadata:
+  name: default
+  namespace: velero
+spec:
+  provider: velero.io/aws
+  objectStorage:
+    bucket: my-velero-backups
+```
+
+### Full Example
+
+```yaml
+apiVersion: velero.io/v1
+kind: BackupStorageLocation
+metadata:
+  name: aws-primary
+  namespace: velero
+spec:
+  provider: velero.io/aws
+  default: true
+  accessMode: ReadWrite
+  objectStorage:
+    bucket: my-velero-backups
+    prefix: cluster-1/
+    caCertRef:
+      name: custom-ca-cert
+      key: ca.crt
+  config:
+    region: us-east-1
+    s3ForcePathStyle: "false"
+    s3Url: ""
+  credential:
+    name: velero-aws-credentials
+    key: cloud
+  backupSyncPeriod: 1m
+  validationFrequency: 1m
+```
+
+### Spec Fields
+
+<ParamField body="provider" type="string" required>
+  The fully-qualified plugin name that implements the `ObjectStore` interface for this storage backend. This must match the name used when the plugin was registered (e.g., `velero.io/aws`, `velero.io/gcp`, `velero.io/azure`).
+</ParamField>
+
+<ParamField body="objectStorage" type="ObjectStorageLocation" required>
+  Configuration for the object storage bucket.
+
+  <Expandable title="ObjectStorageLocation fields">
+    <ParamField body="bucket" type="string" required>
+      The name of the storage bucket where backups will be stored.
+    </ParamField>
+    <ParamField body="prefix" type="string">
+      A path prefix within the bucket to use for all Velero data. Useful for sharing a bucket across multiple clusters or installations. For example, `cluster-1/` stores all data under `s3://my-bucket/cluster-1/`.
+    </ParamField>
+    <ParamField body="caCert" type="[]byte">
+      A PEM-encoded CA certificate bundle to use when verifying TLS connections to the storage provider. Deprecated — use `caCertRef` instead.
+    </ParamField>
+    <ParamField body="caCertRef" type="*corev1.SecretKeySelector">
+      A reference to a Kubernetes Secret containing the CA certificate bundle. The Secret must be in the same namespace as the `BackupStorageLocation`.
+
+      ```yaml
+      caCertRef:
+        name: my-ca-bundle
+        key: ca.crt
+      ```
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="config" type="map[string]string">
+  Provider-specific configuration key-value pairs. These are passed directly to the `ObjectStore.Init()` method. The available keys depend on which provider plugin you are using.
+
+  **Common AWS config keys:**
+
+  | Key | Description |
+  |---|---|
+  | `region` | AWS region (e.g., `us-east-1`) |
+  | `s3ForcePathStyle` | Force path-style S3 URLs (`"true"` or `"false"`) |
+  | `s3Url` | Override the S3 endpoint URL (for S3-compatible stores) |
+  | `kmsKeyId` | AWS KMS key ID for server-side encryption |
+</ParamField>
+
+<ParamField body="credential" type="*corev1.SecretKeySelector">
+  A reference to a Kubernetes Secret containing the credentials for this storage location. If not specified, Velero uses the default credentials configured at the server level (e.g., via environment variables or IAM instance profiles).
+
+  ```yaml
+  credential:
+    name: velero-aws-credentials
+    key: cloud
+  ```
+</ParamField>
+
+<ParamField body="default" type="bool">
+  Whether this location is the default `BackupStorageLocation`. When a backup does not specify `spec.storageLocation`, the default location is used. Only one BSL should be marked as default.
+</ParamField>
+
+<ParamField body="accessMode" type="BackupStorageLocationAccessMode">
+  The permissions for this backup storage location.
+
+  | Value | Description |
+  |---|---|
+  | `ReadWrite` (default) | Velero can read from and write to this location |
+  | `ReadOnly` | Velero can only read from this location; no new backups are written here |
+
+  `ReadOnly` mode is useful for disaster recovery scenarios where you want to restore from a backup location in a secondary region without accidentally overwriting backups.
+</ParamField>
+
+<ParamField body="backupSyncPeriod" type="*metav1.Duration">
+  How frequently Velero syncs backup objects from object storage into the cluster's API server. A value of `0` disables sync. Defaults to the server's `--backup-sync-period` flag value.
+</ParamField>
+
+<ParamField body="validationFrequency" type="*metav1.Duration">
+  How frequently Velero validates that the storage location is accessible and healthy. A value of `0` disables validation. Defaults to the server's `--store-validation-frequency` flag value.
+</ParamField>
+
+### Status Fields
+
+<ResponseField name="phase" type="BackupStorageLocationPhase">
+  The current availability status of the location.
+
+  | Value | Description |
+  |---|---|
+  | `Available` | The location is accessible and ready for reads and writes |
+  | `Unavailable` | The location cannot be reached or is misconfigured |
+</ResponseField>
+
+<ResponseField name="lastValidationTime" type="*metav1.Time">
+  When the storage location was last successfully validated.
+</ResponseField>
+
+<ResponseField name="lastSyncedTime" type="*metav1.Time">
+  When the location's contents were last synced into the cluster's API server (backup objects refreshed).
+</ResponseField>
+
+<ResponseField name="message" type="string">
+  A human-readable message about the location's current status, typically describing errors when the phase is `Unavailable`.
+</ResponseField>
+
+---
+
+## VolumeSnapshotLocation
+
+- **API Group:** `velero.io/v1`
+- **Kind:** `VolumeSnapshotLocation`
+- **Short name:** `vsl`
+- **Scope:** Namespaced (must be in the Velero server namespace)
+
+A `VolumeSnapshotLocation` tells Velero where to store cloud-provider volume snapshots created during backup. It must reference a `VolumeSnapshotter` plugin that handles snapshot creation and restoration for the specified provider.
+
+### Example
+
+```yaml
+apiVersion: velero.io/v1
+kind: VolumeSnapshotLocation
+metadata:
+  name: aws-primary
+  namespace: velero
+spec:
+  provider: velero.io/aws
+  config:
+    region: us-east-1
+  credential:
+    name: velero-aws-credentials
+    key: cloud
+```
+
+```yaml
+apiVersion: velero.io/v1
+kind: VolumeSnapshotLocation
+metadata:
+  name: gcp-snapshots
+  namespace: velero
+spec:
+  provider: velero.io/gcp
+  config:
+    project: my-gcp-project
+    snapshotLocation: us-east1
+```
+
+### Spec Fields
+
+<ParamField body="provider" type="string" required>
+  The fully-qualified plugin name that implements the `VolumeSnapshotter` interface for this snapshot backend. Must match the registered plugin name (e.g., `velero.io/aws`, `velero.io/gcp`, `velero.io/azure`).
+</ParamField>
+
+<ParamField body="config" type="map[string]string">
+  Provider-specific configuration key-value pairs passed to the `VolumeSnapshotter.Init()` method. Available keys depend on the provider plugin.
+
+  **Common AWS config keys:**
+
+  | Key | Description |
+  |---|---|
+  | `region` | AWS region where snapshots are created |
+
+  **Common GCP config keys:**
+
+  | Key | Description |
+  |---|---|
+  | `project` | GCP project ID |
+  | `snapshotLocation` | GCP zone or region for snapshots |
+</ParamField>
+
+<ParamField body="credential" type="*corev1.SecretKeySelector">
+  A reference to a Kubernetes Secret containing the credentials for this snapshot location. If not specified, Velero uses the default credentials configured at the server level.
+
+  ```yaml
+  credential:
+    name: velero-gcp-credentials
+    key: cloud
+  ```
+</ParamField>
+
+### Status Fields
+
+<ResponseField name="phase" type="VolumeSnapshotLocationPhase">
+  The current availability status of the snapshot location.
+
+  | Value | Description |
+  |---|---|
+  | `Available` | The location is accessible and can create/restore snapshots |
+  | `Unavailable` | The location is unreachable or misconfigured |
+</ResponseField>
+
+---
+
+## Managing Storage Locations
+
+### Create a BackupStorageLocation
+
+```bash
+velero backup-location create aws-secondary \
+  --provider velero.io/aws \
+  --bucket my-dr-backups \
+  --prefix cluster-1/ \
+  --config region=us-west-2 \
+  --credential name=velero-aws-credentials,key=cloud \
+  --access-mode ReadOnly
+```
+
+### List BackupStorageLocations
+
+```bash
+velero backup-location get
+# or
+kubectl get backupstoragelocation -n velero
+```
+
+### Set a New Default BackupStorageLocation
+
+```bash
+kubectl patch backupstoragelocation default -n velero \
+  --type merge \
+  -p '{"spec":{"default":false}}'
+
+kubectl patch backupstoragelocation aws-secondary -n velero \
+  --type merge \
+  -p '{"spec":{"default":true}}'
+```
+
+### Create a VolumeSnapshotLocation
+
+```bash
+velero snapshot-location create aws-primary \
+  --provider velero.io/aws \
+  --config region=us-east-1
+```
+
+### List VolumeSnapshotLocations
+
+```bash
+velero snapshot-location get
+# or
+kubectl get volumesnapshotlocation -n velero
+```

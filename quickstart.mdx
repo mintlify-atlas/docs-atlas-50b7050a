@@ -1,80 +1,195 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Quick start"
+description: "Install the Velero CLI and server, take your first backup, and perform a test restore."
 ---
 
-## Get started in three steps
+This guide walks you through installing Velero on a Kubernetes cluster, taking a backup of an application, and restoring it. You need a running Kubernetes cluster (v1.16 or later) with `kubectl` configured, and a supported object storage bucket ready to receive backups.
 
-Get your documentation site running locally and make your first customization.
+<Info>
+  Velero requires an object storage backend such as AWS S3, Google Cloud Storage, or Azure Blob Storage. Before continuing, choose a [supported storage provider](/install/supported-providers) and have your bucket name and credentials available.
+</Info>
 
-### Step 1: Set up your local environment
+## Install the CLI
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+Install the `velero` CLI on your local machine using the method for your platform.
 
-### Step 2: Deploy your changes
+<CodeGroup>
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+```bash macOS (Homebrew)
+brew install velero
+```
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+```bash Linux (GitHub release)
+# Download the latest release tarball for your platform from:
+# https://github.com/vmware-tanzu/velero/releases/latest
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+tar -xvf <RELEASE-TARBALL-NAME>.tar.gz
 
-### Step 3: Go live
+# Move the binary to a directory in your $PATH
+mv velero /usr/local/bin/
+```
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+```powershell Windows (Chocolatey)
+choco install velero
+```
+
+</CodeGroup>
+
+Verify the installation:
+
+```bash
+velero version
+```
+
+## Install the server
+
+<Steps>
+
+  <Step title="Create a credentials file">
+    Create a file containing your storage provider credentials. The format depends on your provider. For AWS, the file looks like this:
+
+    ```ini credentials-velero
+    [default]
+    aws_access_key_id=<YOUR_ACCESS_KEY_ID>
+    aws_secret_access_key=<YOUR_SECRET_ACCESS_KEY>
+    ```
+  </Step>
+
+  <Step title="Run velero install">
+    Run `velero install` with your provider, plugin image, bucket, region, and credentials file. The example below uses AWS S3:
+
+    ```bash
+    velero install \
+      --provider aws \
+      --plugins velero/velero-plugin-for-aws:v1.10.0 \
+      --bucket my-velero-bucket \
+      --backup-location-config region=us-east-1 \
+      --snapshot-location-config region=us-east-1 \
+      --secret-file ./credentials-velero
+    ```
+
+    <Note>
+      Replace `--provider`, `--plugins`, `--bucket`, and the region values with those for your chosen storage provider. See the [supported providers](/install/supported-providers) page for provider-specific instructions.
+    </Note>
+
+    This command deploys the Velero server deployment, installs the required CRDs, and creates a `BackupStorageLocation` and `VolumeSnapshotLocation` configured to your bucket.
+  </Step>
+
+  <Step title="Verify the server is running">
+    Check that the Velero pod is running in the `velero` namespace:
+
+    ```bash
+    kubectl get pods -n velero
+    ```
+
+    The output should show the `velero` pod with a `Running` status. You can also check the server version:
+
+    ```bash
+    velero version
+    ```
+
+    Both the client version and server version should be reported.
+  </Step>
+
+</Steps>
+
+## Take your first backup
+
+<Steps>
+
+  <Step title="Deploy a sample application">
+    Clone the Velero repository to access example manifests, then deploy the sample nginx application:
+
+    ```bash
+    git clone https://github.com/vmware-tanzu/velero.git
+    cd velero
+    kubectl apply -f examples/nginx-app/base.yaml
+    ```
+
+    This creates an `nginx-example` namespace with a deployment and service.
+  </Step>
+
+  <Step title="Create a backup">
+    Back up the `nginx-example` namespace:
+
+    ```bash
+    velero backup create nginx-backup --include-namespaces nginx-example
+    ```
+  </Step>
+
+  <Step title="Verify the backup completed">
+    Check the backup status:
+
+    ```bash
+    velero backup describe nginx-backup
+    ```
+
+    Wait until the `Phase` field shows `Completed`. You can also list all backups:
+
+    ```bash
+    velero backup get
+    ```
+  </Step>
+
+</Steps>
+
+## Perform a test restore
+
+<Steps>
+
+  <Step title="Simulate data loss">
+    Delete the `nginx-example` namespace to simulate a disaster:
+
+    ```bash
+    kubectl delete namespaces nginx-example
+    ```
+
+    Wait for the namespace to be fully deleted before continuing.
+  </Step>
+
+  <Step title="Restore from the backup">
+    Restore the namespace from the backup you created:
+
+    ```bash
+    velero restore create --from-backup nginx-backup
+    ```
+  </Step>
+
+  <Step title="Verify the restore">
+    Check the restore status:
+
+    ```bash
+    velero restore get
+    ```
+
+    Then confirm the application resources are back in the cluster:
+
+    ```bash
+    kubectl get all -n nginx-example
+    ```
+
+    You should see the deployment and service restored.
+  </Step>
+
+</Steps>
+
+<Check>
+  You have successfully installed Velero, taken a backup, and restored it. Your cluster is now protected.
+</Check>
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="How Velero works" icon="gears" href="/how-velero-works">
+    Understand the backup and restore architecture in depth.
+  </Card>
+  <Card title="Customize installation" icon="sliders" href="/install/customize-installation">
+    Configure priority classes, node selectors, resource requests, and more.
+  </Card>
+  <Card title="Scheduled backups" icon="clock" href="/backups/scheduled-backups">
+    Set up recurring backups using cron expressions.
+  </Card>
+  <Card title="Resource filtering" icon="filter" href="/backups/resource-filtering">
+    Back up specific namespaces, resource types, or labels.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

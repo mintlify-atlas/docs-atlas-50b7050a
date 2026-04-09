@@ -1,0 +1,264 @@
+---
+title: "Restore hooks"
+description: "Configure InitContainer and Exec hooks to run custom commands during and after pod restoration."
+---
+
+Restore hooks let you run custom actions during or after the restore process. Velero supports two kinds of restore hooks:
+
+<CardGroup cols={2}>
+  <Card title="InitContainer hooks" icon="play">
+    Add init containers to a restored pod before its application containers start. Use these to run setup logic against restored data.
+  </Card>
+  <Card title="Exec hooks" icon="terminal">
+    Execute commands inside a restored pod's containers after they start. Use these to reload state, warm caches, or perform post-restore validation.
+  </Card>
+</CardGroup>
+
+## InitContainer restore hooks
+
+An InitContainer hook inserts one or more init containers into a pod's spec at restore time. These init containers run before the pod's application containers start, giving you a window to prepare restored data.
+
+<Note>
+The hook-injected init container is placed first in the pod's `initContainers` list. If the pod used File System Backup, the hook container is placed after the `restore-wait` init container that Velero injects. Mutating admission webhooks in your cluster may alter this ordering.
+</Note>
+
+### Specify via pod annotations
+
+Annotate the pod before taking the backup. Velero reads these annotations at restore time.
+
+| Annotation | Required | Description |
+|---|---|---|
+| `init.hook.restore.velero.io/container-image` | No | Container image for the init container. |
+| `init.hook.restore.velero.io/container-name` | No | Name for the init container. |
+| `init.hook.restore.velero.io/command` | No | Entrypoint command. Not run inside a shell — include a shell explicitly if needed. Use JSON array syntax for multiple arguments: `["/bin/sh", "-c", "date"]`. |
+
+**Add annotations before taking the backup:**
+
+```bash
+kubectl annotate pod -n <POD_NAMESPACE> <POD_NAME> \
+  init.hook.restore.velero.io/container-name=restore-hook \
+  init.hook.restore.velero.io/container-image=alpine:latest \
+  init.hook.restore.velero.io/command='["/bin/ash", "-c", "date"]'
+```
+
+Velero adds the following init container to the pod when it's restored:
+
+```json
+{
+  "command": ["/bin/ash", "-c", "date"],
+  "image": "alpine:latest",
+  "imagePullPolicy": "Always",
+  "name": "restore-hook"
+}
+```
+
+### Specify via Restore spec
+
+You can define InitContainer hooks directly in the `Restore` resource. This approach supports multiple init containers per pod and lets you target specific namespaces or resources.
+
+```yaml
+apiVersion: velero.io/v1
+kind: Restore
+metadata:
+  name: r2
+  namespace: velero
+spec:
+  backupName: b2
+  includedNamespaces:
+    - '*'
+  hooks:
+    resources:
+      - name: restore-hook-1
+        includedNamespaces:
+          - app
+        postHooks:
+          - init:
+              initContainers:
+                - name: restore-hook-init1
+                  image: alpine:latest
+                  volumeMounts:
+                    - mountPath: /restores/pvc1-vm
+                      name: pvc1-vm
+                  command:
+                    - /bin/ash
+                    - -c
+                    - echo -n "FOOBARBAZ" >> /restores/pvc1-vm/foobarbaz
+                - name: restore-hook-init2
+                  image: alpine:latest
+                  volumeMounts:
+                    - mountPath: /restores/pvc2-vm
+                      name: pvc2-vm
+                  command:
+                    - /bin/ash
+                    - -c
+                    - echo -n "DEADFEED" >> /restores/pvc2-vm/deadfeed
+```
+
+This spec adds both init containers to every pod in the `app` namespace during restore.
+
+### Hook spec fields — InitContainer
+
+| Field | Type | Description |
+|---|---|---|
+| `initContainers` | list | List of init container specs to inject into the pod. Each entry is a standard Kubernetes container spec. |
+| `timeout` | duration | Maximum time Velero waits for the init containers to complete. |
+
+## Exec restore hooks
+
+An Exec restore hook runs a command inside a running container after the pod has been restored and the container has started.
+
+<Note>
+If a pod has the `post.hook.restore.velero.io/command` annotation, only that annotation-based hook runs. Hooks from the Restore spec are not executed in that pod.
+</Note>
+
+### Specify via pod annotations
+
+| Annotation | Required | Description |
+|---|---|---|
+| `post.hook.restore.velero.io/container` | No | Container name to execute the hook in. Defaults to the pod's first container. |
+| `post.hook.restore.velero.io/command` | No | Command to execute. Not run inside a shell by default. Use JSON array syntax for multiple arguments. |
+| `post.hook.restore.velero.io/on-error` | No | How to handle execution failures. `Continue` (default) logs the error and moves on. `Fail` stops all further hooks and marks the restore as `PartiallyFailed`. |
+| `post.hook.restore.velero.io/exec-timeout` | No | How long to wait after execution begins before treating it as a failure. Default: 30 seconds. |
+| `post.hook.restore.velero.io/wait-timeout` | No | How long to wait for the container to become ready before executing. If not set, Velero waits indefinitely. The wait starts when the container is restored — account for image pull and volume mount time. |
+| `post.hook.restore.velero.io/wait-for-ready` | No | If `"true"`, waits until the container passes its readiness probe before executing. Use with caution: this affects all hooks in that pod, including backup hooks. |
+
+**Example — restore a PostgreSQL database from a SQL dump:**
+
+```bash
+kubectl annotate pod -n <POD_NAMESPACE> <POD_NAME> \
+  post.hook.restore.velero.io/container=postgres \
+  post.hook.restore.velero.io/command='["/bin/bash", "-c", "psql < /backup/backup.sql"]' \
+  post.hook.restore.velero.io/wait-timeout=5m \
+  post.hook.restore.velero.io/exec-timeout=45s \
+  post.hook.restore.velero.io/on-error=Continue
+```
+
+### Specify via Restore spec
+
+The Restore spec approach supports multiple exec hooks per pod, ordered execution within a container, and fine-grained container targeting.
+
+```yaml
+apiVersion: velero.io/v1
+kind: Restore
+metadata:
+  name: r2
+  namespace: velero
+spec:
+  backupName: b2
+  includedNamespaces:
+    - '*'
+  hooks:
+    resources:
+      - name: restore-hook-1
+        includedNamespaces:
+          - app
+        postHooks:
+          - exec:
+              container: postgres
+              command:
+                - /bin/bash
+                - -c
+                - while ! pg_isready; do sleep 1; done
+              execTimeout: 1m
+              waitTimeout: 5m
+              onError: Fail
+          - exec:
+              container: postgres
+              command:
+                - /bin/bash
+                - -c
+                - psql < /backup/backup.sql
+              execTimeout: 1m
+              waitTimeout: 6m
+          - exec:
+              container: sidecar
+              command:
+                - /bin/bash
+                - -c
+                - date > /start
+```
+
+In this example, both `postgres` hooks run in order before the `sidecar` hook executes. Because all hooks target different containers, the sidecar hook may wait several minutes if the postgres hooks take time.
+
+### Hook spec fields — Exec
+
+| Field | Type | Description |
+|---|---|---|
+| `container` | string | Container to execute the command in. Defaults to the pod's first container. |
+| `command` | list | Command and arguments to execute. Required. |
+| `onError` | string | `Continue` (default) or `Fail`. |
+| `execTimeout` | duration | Maximum time to wait after the command starts. |
+| `waitTimeout` | duration | Maximum time to wait for the container to be ready. |
+| `waitForReady` | bool | If `true`, waits for the container's readiness probe to pass before running the command. |
+
+## Hook targeting with the Restore spec
+
+The `hooks.resources` list in the Restore spec lets you define where hooks apply:
+
+```yaml
+hooks:
+  resources:
+    - name: my-hook
+      includedNamespaces:
+        - production
+      excludedNamespaces:
+        - kube-system
+      includedResources:
+        - pods
+      labelSelector:
+        matchLabels:
+          app: web
+      postHooks:
+        - exec:
+            command: ["/bin/sh", "-c", "echo restored"]
+```
+
+| Field | Description |
+|---|---|
+| `name` | Identifier for this hook spec. Required. |
+| `includedNamespaces` | Namespaces where this hook applies. Defaults to all namespaces. |
+| `excludedNamespaces` | Namespaces where this hook does not apply. |
+| `includedResources` | Resource types where this hook applies. Defaults to all resources. |
+| `excludedResources` | Resource types where this hook does not apply. |
+| `labelSelector` | Only apply the hook to resources matching this label selector. |
+| `postHooks` | List of `init` or `exec` hook definitions to execute. |
+
+## Execution ordering
+
+- All hooks applicable to a single container execute **sequentially** in that container, in the order they appear in the Restore spec.
+- If a pod has multiple containers with hooks, all hooks for one container finish before hooks in the next container begin.
+- Velero guarantees no two hooks for a single pod run in parallel. Hooks for different pods may run in parallel.
+
+## Using environment variables in hooks
+
+Exec hooks don't run inside a shell by default. To reference environment variables defined on the container, include a shell in your command:
+
+```yaml
+postHooks:
+  - exec:
+      container: mysql
+      command:
+        - /bin/sh
+        - -c
+        - mysql --password=$MYSQL_ROOT_PASSWORD -e "FLUSH TABLES WITH READ LOCK"
+      onError: Fail
+```
+
+The container must support the shell you specify.
+
+## Viewing hook execution results
+
+After the restore completes, use `velero restore describe` to see hook execution results:
+
+```bash
+velero restore describe <RESTORE_NAME>
+```
+
+The output includes a summary of hook attempts and failures:
+
+```
+HooksAttempted:   4
+HooksFailed:      1
+```
+
+Detailed failure messages appear in the `Errors` section of the output.

@@ -1,0 +1,72 @@
+---
+title: "Uninstalling Velero"
+description: "Remove Velero server components from your Kubernetes cluster while preserving backup data in object storage."
+---
+
+Uninstalling Velero removes the server components from your cluster — the Velero deployment, the node-agent DaemonSet, all associated Kubernetes resources (RBAC, ServiceAccounts, ConfigMaps, Secrets), and the Velero CustomResourceDefinitions.
+
+<Warning>
+  Uninstalling Velero does **not** delete any backup data stored in your object storage bucket or any volume snapshots created by Velero. Your backups remain intact and can be accessed independently of Velero. If you want to delete backups, do so explicitly before or after uninstalling.
+</Warning>
+
+## Uninstall command
+
+Run the following command to remove all resources created by `velero install`:
+
+```bash
+velero uninstall
+```
+
+The command prompts for confirmation before proceeding. To skip the confirmation prompt:
+
+```bash
+velero uninstall --force
+```
+
+## What is removed
+
+The `velero uninstall` command removes:
+
+- The `velero` Deployment
+- The `node-agent` DaemonSet (if installed)
+- The `node-agent-windows` DaemonSet (if installed)
+- All Velero CustomResourceDefinitions (CRDs)
+- The `velero` Namespace and all namespaced resources within it (ServiceAccount, ClusterRoleBinding, ConfigMaps, Secrets)
+
+## What is preserved
+
+- Backup data in your object storage bucket
+- Volume snapshots created by Velero in your cloud provider
+- Any backup storage location or volume snapshot location credentials stored outside the `velero` namespace
+
+## Manual CRD cleanup
+
+If CRDs are not removed by `velero uninstall` (for example, if they were installed separately with `--crds-only`), remove them manually:
+
+```bash
+kubectl delete crds \
+  backups.velero.io \
+  backuprepositories.velero.io \
+  backupstoragelocations.velero.io \
+  deletebackuprequests.velero.io \
+  downloadrequests.velero.io \
+  podvolumebackups.velero.io \
+  podvolumerestores.velero.io \
+  restores.velero.io \
+  schedules.velero.io \
+  serverstatusrequests.velero.io \
+  volumesnapshotlocations.velero.io \
+  datadownloads.velero.io \
+  datauploads.velero.io
+```
+
+## Verify removal
+
+Confirm all Velero resources have been removed:
+
+```bash
+kubectl get all -n velero
+kubectl get crds | grep velero
+```
+
+Both commands should return no results after a successful uninstall.

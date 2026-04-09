@@ -1,0 +1,216 @@
+---
+title: "Performance Guidance"
+description: "Benchmark results and configuration guidance for optimizing Velero file system backup and restore performance with Kopia and Restic uploaders."
+---
+
+Velero supports both the Restic and Kopia uploaders for file system backup and restore. Resource consumption and time to completion differ significantly between them. This page summarizes benchmark results and offers configuration guidance. Test results vary across infrastructures — treat these as reference data, not guarantees.
+
+## Test infrastructure
+
+All benchmarks used Minio as the Velero backend storage and NFS for persistent volumes. The Minio and NFS servers ran on separate VMs with 300 MB/s write and 175 MB/s read throughput.
+
+```text
+Kubernetes: v1.21.14 (server) / v1.22.4 (client)
+Docker:     20.10.12
+Nodes:      1 master + 6 worker nodes
+CPU:        4× Intel Xeon Gold 6230R @ 2.10 GHz
+Memory:     3.8 GiB per node
+Disk:       VMware virtual SSD
+Velero:     v1.10 pre-release
+```
+
+Compression was disabled for both uploaders during testing. Metrics captured: backup time, maximum CPU usage, maximum memory usage, and backend storage consumption for the `node-agent` daemonset.
+
+## Benchmark results
+
+### Case 1 — Massive empty files
+
+**4 194 304 files, 2 396 745 directories, 0 B per file**
+
+| Uploader | Resources | Time    | Max CPU | Max memory | Repo size |
+|----------|-----------|---------|---------|------------|-----------|
+| Kopia    | 1c / 2 GB | 24m 54s | 65%     | 1530 MB    | 80 MB     |
+| Restic   | 1c / 2 GB | 52m 31s | 55%     | 1708 MB    | 3.3 GB    |
+| Kopia    | 4c / 4 GB | 24m 52s | 63%     | 2216 MB    | 80 MB     |
+| Restic   | 4c / 4 GB | 52m 28s | 54%     | 2329 MB    | 3.3 GB    |
+
+**Key findings:**
+- Memory exceeds Velero's default 1 GB limit for both uploaders with massive empty files.
+- Increasing from 1c/2 GB to 4c/4 GB shows no meaningful time reduction for either uploader.
+- Restic is roughly twice as slow as Kopia under the same resource allocation.
+- Restic produces an unexpectedly large repository (3.3 GB for 0 bytes of content).
+
+### Case 2 — Scaling file count (100 B files)
+
+#### 2.1 — 235 298 files, 137 257 directories, 22 MB total
+
+| Uploader | Resources | Time   | Max CPU | Max memory | Repo size |
+|----------|-----------|--------|---------|------------|-----------|
+| Kopia    | 1c / 1 GB | 2m 34s | 70%     | 692 MB     | 108 MB    |
+| Restic   | 1c / 1 GB | 3m 09s | 54%     | 714 MB     | 275 MB    |
+
+#### 2.2 — 470 596 files, 137 257 directories, 45 MB total
+
+| Uploader | Resources | Time   | Max CPU | Max memory | Repo size |
+|----------|-----------|--------|---------|------------|-----------|
+| Kopia    | 1c / 1 GB | 3m 45s | 68%     | 831 MB     | 108 MB    |
+| Restic   | 1c / 1 GB | 4m 53s | 57%     | 788 MB     | 275 MB    |
+
+#### 2.3 — 705 894 files, 137 257 directories, 67 MB total
+
+| Uploader | Resources | Time   | Max CPU | Max memory | Repo size |
+|----------|-----------|--------|---------|------------|-----------|
+| Kopia    | 1c / 1 GB | 5m 06s | 71%     | 861 MB     | 108 MB    |
+| Restic   | 1c / 1 GB | 6m 23s | 56%     | 810 MB     | 275 MB    |
+
+#### 2.4 — 2 097 152 files, 2 396 745 directories, 200 MB total
+
+| Uploader | Resources | Time    | Max CPU | Max memory | Repo size |
+|----------|-----------|---------|---------|------------|-----------|
+| Kopia    | 1c / 1 GB | OOM     | 74%     | N/A        | N/A       |
+| Restic   | 1c / 1 GB | 41m 47s | 52%     | 904 MB     | 3.2 GB    |
+
+**Key findings:**
+- Memory grows linearly with file count until the Kopia uploader OOMs at ~2 million files with 1 GB limit.
+- Kopia becomes progressively faster relative to Restic as file count increases.
+- Restic's repository remains significantly larger than Kopia's across all cases.
+
+### Case 3 — Large files (10 GB total)
+
+**10 625 files, 781 directories, 1 MB per file**
+
+| Uploader | Resources | Time   | Max CPU | Max memory | Repo size |
+|----------|-----------|--------|---------|------------|-----------|
+| Kopia    | 1c / 2 GB | 1m 37s | 75%     | 251 MB     | 10 GB     |
+| Restic   | 1c / 2 GB | 5m 25s | 100%    | 153 MB     | 10 GB     |
+| Kopia    | 4c / 4 GB | 1m 35s | 75%     | 248 MB     | 10 GB     |
+| Restic   | 4c / 4 GB | 3m 17s | 171%    | 126 MB     | 10 GB     |
+
+**Key findings:**
+- Adding CPU cores has minimal effect for Kopia but reduces Restic's time by roughly one-third.
+- For large-file workloads, allocate more CPU to Restic.
+- Repository size is equivalent between uploaders for large files.
+
+### Case 4 — Very large backup (900 GB total)
+
+**900 files, 1 directory, 1 GB per file**
+
+| Uploader | Resources | Time      | Max CPU | Max memory | Repo size |
+|----------|-----------|-----------|---------|------------|-----------|
+| Kopia    | 1c / 2 GB | 2h 30m    | 100%    | 714 MB     | 900 GB    |
+| Restic   | 1c / 2 GB | Timeout   | 100%    | 416 MB     | N/A       |
+| Kopia    | 4c / 4 GB | 1h 42m    | 138%    | 786 MB     | 900 GB    |
+| Restic   | 4c / 4 GB | 2h 15m    | 351%    | 606 MB     | 900 GB    |
+
+**Key findings:**
+- Restic times out with 1c/2 GB when backing up very large datasets.
+- Kopia is faster and uses fewer resources for very large backups.
+- Allocate more memory to Restic when backing up large data volumes to avoid timeouts.
+
+## Summary and recommendations
+
+<CardGroup cols={2}>
+  <Card title="Prefer Kopia for most workloads" icon="gauge-high">
+    Kopia is consistently faster than Restic under the same resource constraints, especially for large data volumes and workloads with many small files.
+  </Card>
+  <Card title="Increase resources beyond defaults" icon="memory">
+    Default resource limits (1 CPU, 1 GB memory) are insufficient for large or file-dense backups. Set resource requests and limits based on your actual data profile.
+  </Card>
+  <Card title="Scale CPU for Restic large-file workloads" icon="microchip">
+    If you use Restic with large files, adding CPU cores meaningfully reduces backup time. Kopia sees less benefit from additional CPU in the same scenario.
+  </Card>
+  <Card title="Add memory for massive small files" icon="server">
+    Backing up millions of small or empty files pushes memory usage above 1 GB for both uploaders. Increase the memory limit to avoid OOM kills.
+  </Card>
+</CardGroup>
+
+## Configuring node-agent resources
+
+The `node-agent` daemonset handles file system backup and restore operations. Patch its resource requests and limits based on your workload:
+
+```yaml
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: node-agent
+  namespace: velero
+spec:
+  template:
+    spec:
+      containers:
+      - name: node-agent
+        resources:
+          requests:
+            cpu: "1"
+            memory: 1Gi
+          limits:
+            cpu: "4"
+            memory: 4Gi
+```
+
+Apply changes with:
+
+```bash
+kubectl patch daemonset node-agent -n velero --patch-file node-agent-patch.yaml
+```
+
+<Tip>
+For workloads with millions of files, start with at least 2 GB memory. For very large data volumes (hundreds of GB), provision at least 4c/4 GB and use Kopia as the uploader.
+</Tip>
+
+## Configuring Velero server resources
+
+The Velero server deployment itself is not a bottleneck for uploader performance, but it manages scheduling and status tracking. Adjust its resources if you observe sluggish status updates or scheduling delays during large parallel backup runs:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: velero
+  namespace: velero
+spec:
+  template:
+    spec:
+      containers:
+      - name: velero
+        resources:
+          requests:
+            cpu: 500m
+            memory: 128Mi
+          limits:
+            cpu: "1"
+            memory: 512Mi
+```
+
+## Uploader selection guidance
+
+<Tabs>
+  <Tab title="Kopia (recommended)">
+    Kopia is the default uploader since Velero v1.10 and is recommended for all new deployments.
+
+    **Advantages:**
+    - Faster backup times across all tested workloads
+    - Significantly smaller repository size for file-dense workloads
+    - Better resource efficiency for very large datasets
+
+    **Considerations:**
+    - Higher memory usage than Restic for massive small-file workloads (millions of files)
+    - Set memory limits above 1 GB when backing up millions of files
+  </Tab>
+  <Tab title="Restic">
+    Restic remains supported but is slower and produces larger repositories in most tested scenarios.
+
+    **When it may be appropriate:**
+    - Environments where Kopia is not yet validated
+    - Scenarios where lower peak memory is critical and the backup is moderate in size
+
+    **Considerations:**
+    - Times out on very large datasets with default resource limits (1c/2 GB)
+    - Repository size is much larger for small-file or empty-file workloads
+    - Allocate additional CPU for better performance with large files
+  </Tab>
+</Tabs>
+
+<Warning>
+With Restic, default resource limits make it prone to timeouts when backing up large amounts of data and prone to OOM when backing up massive numbers of small files. Always configure resource limits appropriate to your workload.
+</Warning>

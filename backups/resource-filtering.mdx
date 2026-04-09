@@ -1,0 +1,562 @@
+---
+title: "Resource Filtering"
+description: "Filter resources included in or excluded from Velero backups and restores by namespace, resource type, label selector, and resource policies."
+---
+
+Velero provides fine-grained control over which resources are included in or excluded from a backup or restore. By default, when no filtering options are specified, Velero includes all objects.
+
+Filters can be combined. Include filters take precedence: when both a wildcard and a specific resource are included, the wildcard takes precedence.
+
+<Note>
+Old filter parameters (`--include-resources`, `--exclude-resources`, `--include-cluster-resources`) and new scoped parameters (`--include-cluster-scoped-resources`, `--exclude-cluster-scoped-resources`, `--include-namespace-scoped-resources`, `--exclude-namespace-scoped-resources`) **cannot be used together** in the same command.
+</Note>
+
+---
+
+## Include Filters
+
+Include filters limit the backup or restore to only the specified resources. Everything else is excluded.
+
+### --include-namespaces
+
+Include only specific namespaces. Accepts glob patterns. Default is `*` (all namespaces).
+
+```bash
+# Back up a single namespace
+velero backup create <backup-name> --include-namespaces <namespace>
+
+# Restore two namespaces
+velero restore create <backup-name> --include-namespaces <namespace1>,<namespace2>
+```
+
+See [Namespace Glob Patterns](#namespace-glob-patterns) for supported pattern syntax.
+
+### --include-resources
+
+Specify Kubernetes resource types to include, formatted as `resource.group` (e.g. `storageclasses.storage.k8s.io`). Use `*` for all resources.
+
+Cannot be used with `--include-cluster-scoped-resources`, `--exclude-cluster-scoped-resources`, `--include-namespace-scoped-resources`, or `--exclude-namespace-scoped-resources`.
+
+```bash
+# Back up all deployments in the cluster
+velero backup create <backup-name> --include-resources deployments
+
+# Restore deployments and configmaps
+velero restore create <backup-name> --include-resources deployments,configmaps
+
+# Back up deployments in a specific namespace
+velero backup create <backup-name> \
+  --include-resources deployments \
+  --include-namespaces <namespace>
+```
+
+### --include-cluster-resources
+
+Controls whether cluster-scoped resources are included. Cannot be used with the scoped resource flags.
+
+| Value | Behavior |
+|-------|----------|
+| `true` | All cluster-scoped resources are included |
+| `false` | No cluster-scoped resources are included |
+| not set (auto) | Included when backing up all namespaces; excluded when namespace filtering is used |
+
+```bash
+# Back up entire cluster including cluster-scoped resources (default behavior)
+velero backup create <backup-name>
+
+# Restore only namespaced resources
+velero restore create <backup-name> --include-cluster-resources=false
+
+# Back up a namespace and explicitly include cluster-scoped resources
+velero backup create <backup-name> \
+  --include-namespaces <namespace> \
+  --include-cluster-resources=true
+```
+
+<Note>
+Even with `--include-cluster-resources` not set or `false`, some cluster-scoped resources (e.g. PersistentVolumes linked to PVCs) may still be backed up if triggered by a custom action, unless `--include-cluster-resources=false` is explicitly set.
+</Note>
+
+### --include-cluster-scoped-resources
+
+Include specific cluster-scoped resource types. Formatted as `resource.group`. Use `*` for all cluster-scoped resources. Only applies to backups (not restores).
+
+Cannot be used with `--include-resources`, `--exclude-resources`, or `--include-cluster-resources`.
+
+```bash
+# Back up all StorageClasses and ClusterRoles
+velero backup create <backup-name> \
+  --include-cluster-scoped-resources="storageclasses,clusterroles"
+
+# Back up all cluster-scoped resources
+velero backup create <backup-name> \
+  --include-cluster-scoped-resources="*"
+```
+
+### --include-namespace-scoped-resources
+
+Include specific namespace-scoped resource types. Formatted as `resource.group` (e.g. `deployments.apps`). Use `*` for all namespace-scoped resources. Only applies to backups (not restores).
+
+Cannot be used with `--include-resources`, `--exclude-resources`, or `--include-cluster-resources`.
+
+```bash
+# Back up all Deployments and ConfigMaps
+velero backup create <backup-name> \
+  --include-namespace-scoped-resources="deployments.apps,configmaps"
+
+# Back up all namespace-scoped resources
+velero backup create <backup-name> \
+  --include-namespace-scoped-resources="*"
+```
+
+### --selector
+
+Include only resources matching a [Kubernetes label selector](https://kubernetes.io/docs/concepts/overview/working-with-objects/labels/#label-selectors).
+
+```bash
+# Include resources with the label key=value
+velero backup create <backup-name> --selector <key>=<value>
+
+# Include resources that do NOT match the selector
+velero backup create <backup-name> --selector "<key> notin (<value>)"
+```
+
+### --or-selector
+
+Include resources that match **at least one** label selector from a list. Selectors are separated by ` or ` (with spaces). Cannot be used together with `--selector`.
+
+```bash
+# Include resources matching foo=bar OR baz=qux
+velero backup create backup1 --or-selector "foo=bar or baz=qux"
+
+# Restore production-labeled resources (multiple variations)
+velero restore create restore-prod \
+  --from-backup=prod-backup \
+  --or-selector "env in (prod,production) or environment in (prod, production)"
+```
+
+---
+
+## Exclude Filters
+
+Exclude filters remove specific resources from an otherwise broader backup or restore. Wildcard excludes are not supported — only specific resource names can be excluded.
+
+### --exclude-namespaces
+
+Exclude specific namespaces. Accepts glob patterns.
+
+```bash
+# Exclude kube-system from a cluster backup
+velero backup create <backup-name> --exclude-namespaces kube-system
+
+# Exclude multiple namespaces during a restore
+velero restore create <backup-name> \
+  --exclude-namespaces <namespace1>,<namespace2>
+```
+
+### --exclude-resources
+
+Exclude specific Kubernetes resource types, formatted as `resource.group`.
+
+Cannot be used with `--include-cluster-scoped-resources`, `--exclude-cluster-scoped-resources`, `--include-namespace-scoped-resources`, or `--exclude-namespace-scoped-resources`.
+
+```bash
+# Exclude secrets from the backup
+velero backup create <backup-name> --exclude-resources secrets
+
+# Exclude secrets and rolebindings
+velero backup create <backup-name> \
+  --exclude-resources secrets,rolebindings
+```
+
+### velero.io/exclude-from-backup=true
+
+Resources labeled with `velero.io/exclude-from-backup=true` are always excluded from backups, even if they would otherwise match the backup's selectors.
+
+```bash
+kubectl label -n <ITEM_NAMESPACE> <RESOURCE>/<NAME> velero.io/exclude-from-backup=true
+```
+
+### --exclude-cluster-scoped-resources
+
+Exclude specific cluster-scoped resource types. Use `*` to exclude all cluster-scoped resources. Only applies to backups.
+
+Cannot be used with `--include-resources`, `--exclude-resources`, or `--include-cluster-resources`.
+
+```bash
+# Exclude StorageClasses and ClusterRoles
+velero backup create <backup-name> \
+  --exclude-cluster-scoped-resources="storageclasses,clusterroles"
+
+# Exclude all cluster-scoped resources
+velero backup create <backup-name> \
+  --exclude-cluster-scoped-resources="*"
+```
+
+### --exclude-namespace-scoped-resources
+
+Exclude specific namespace-scoped resource types. Use `*` to exclude all namespace-scoped resources. Only applies to backups.
+
+Cannot be used with `--include-resources`, `--exclude-resources`, or `--include-cluster-resources`.
+
+```bash
+# Exclude Deployments and ConfigMaps
+velero backup create <backup-name> \
+  --exclude-namespace-scoped-resources="deployments.apps,configmaps"
+
+# Exclude all namespace-scoped resources
+velero backup create <backup-name> \
+  --exclude-namespace-scoped-resources="*"
+```
+
+---
+
+## Namespace Glob Patterns
+
+The `--include-namespaces` and `--exclude-namespaces` flags support glob pattern matching.
+
+### Supported pattern characters
+
+| Pattern | Description | Example |
+|---------|-------------|---------|
+| `*` | Matches any sequence of characters | `app-*` matches `app-prod`, `app-staging` |
+| `?` | Matches exactly one character | `ns?` matches `ns1`, `ns2` but not `ns10` |
+| `[abc]` | Matches any single character in the set | `ns[123]` matches `ns1`, `ns2`, `ns3` |
+| `[a-z]` | Matches any character in the range | `ns[a-c]` matches `nsa`, `nsb`, `nsc` |
+
+### Unsupported patterns
+
+The following patterns cause validation errors and are not supported:
+
+- `**` — consecutive asterisks
+- `|` — alternation
+- `()` — grouping
+- `!` — negation
+- `{}` — brace expansion
+
+### Special cases
+
+- `*` alone means "all namespaces" and is reserved — it is not expanded as a glob
+- `[]` (empty brackets) is invalid
+- Unclosed brackets cause validation errors
+
+### Glob pattern examples
+
+```bash
+# Back up all production namespaces, excluding test namespaces
+velero backup create prod-backup \
+  --include-namespaces "*-prod" \
+  --exclude-namespaces "test-*"
+
+# Back up specific numbered namespaces
+velero backup create numbered-backup \
+  --include-namespaces "app-[0-9]"
+
+# Restore namespaces matching multiple patterns (comma-separated)
+velero restore create my-restore \
+  --from-backup my-backup \
+  --include-namespaces "frontend-*,backend-*"
+```
+
+---
+
+## Resource Policies
+
+Resource policies provide a configmap-based mechanism for defining reusable, structured filtering rules for backups, including volume-level control.
+
+### Creating and using resource policies
+
+<Steps>
+  <Step title="Create a resource policies ConfigMap">
+    Define your policies in a YAML file and create a ConfigMap in the Velero namespace:
+
+    ```bash
+    kubectl create cm <configmap-name> --from-file <yaml-file> -n velero
+    ```
+  </Step>
+  <Step title="Reference the ConfigMap in a backup">
+    ```bash
+    velero backup create <backup-name> \
+      --resource-policies-configmap <configmap-name>
+    ```
+
+    This flag can be combined with other include/exclude filters.
+  </Step>
+</Steps>
+
+### IncludeExcludePolicy
+
+The `includeExcludePolicy` section defines namespace-scoped and cluster-scoped resource filters that can be reused across multiple backups.
+
+```yaml
+version: v1
+includeExcludePolicy:
+  includedClusterScopedResources:
+    - "crd"
+  excludedClusterScopedResources: []
+  includedNamespaceScopedResources: []
+  excludedNamespaceScopedResources:
+    - "configmap"
+    - "event"
+```
+
+Using this policy with a backup:
+
+```bash
+velero backup create <backup-name> \
+  --resource-policies-configmap my-policy \
+  --include-namespaces my-workload-ns
+```
+
+This backs up all resources in `my-workload-ns` except `configmap` and `event`, plus all CRDs cluster-wide.
+
+<Warning>
+`includeExcludePolicy` does not work with `--include-resources`, `--exclude-resources`, or `--include-cluster-resources`. Using them together causes the backup to fail with `FailedValidation`. Wildcard (`*`) values are also not supported in `includeExcludePolicy` filters.
+</Warning>
+
+When `includeExcludePolicy` is used alongside scoped resource filters in the backup spec, filters in the backup spec have **higher priority** and override the policy.
+
+### VolumePolicy
+
+Volume policies let you control how Velero handles individual volumes based on conditions like storage class, capacity, volume source, PVC labels, and PVC phase.
+
+#### Supported actions
+
+| Action | Description |
+|--------|-------------|
+| `skip` | Do not back up the volume's data |
+| `snapshot` | Back up the volume using snapshot (native, CSI, or CSI data mover) |
+| `fs-backup` | Back up the volume using file system backup |
+
+#### Full policy template
+
+```yaml
+version: v1
+includeExcludePolicy:
+  includedClusterScopedResources:
+    - "crd"
+    - "pv"
+  excludedClusterScopedResources: []
+  includedNamespaceScopedResources:
+    - "pod"
+    - "service"
+    - "deployment"
+    - "pvc"
+  excludedNamespaceScopedResources:
+    - "configmap"
+    - "secret"
+volumePolicies:
+  - conditions:
+      capacity: "10,100Gi"
+      csi:
+        driver: ebs.csi.aws.com
+      storageClass:
+        - gp2
+        - standard
+      pvcPhase:
+        - Pending
+    action:
+      type: skip
+  - conditions:
+      capacity: "0,100Gi"
+      nfs:
+        server: 192.168.200.90
+        path: /mnt/data
+    action:
+      type: skip
+  - conditions:
+      nfs:
+        server: 192.168.200.90
+    action:
+      type: fs-backup
+  - conditions:
+      nfs: {}
+    action:
+      type: skip
+  - conditions:
+      csi: {}
+    action:
+      type: snapshot
+  - conditions:
+      volumeTypes:
+        - emptyDir
+        - downwardAPI
+        - configmap
+        - cinder
+    action:
+      type: skip
+```
+
+#### Supported conditions
+
+<Accordion title="capacity">
+Match volumes whose size falls within a range. Units follow Kubernetes storage conventions (`Ki`, `Mi`, `Gi`, `Ti`):
+
+```yaml
+# Match volumes between 10Gi and 100Gi (inclusive)
+capacity: "10Gi,100Gi"
+
+# Match volumes up to 5Gi
+capacity: ",5Gi"
+
+# Match volumes larger than 5Gi (inclusive)
+capacity: "5Gi,"
+```
+</Accordion>
+
+<Accordion title="storageClass">
+Match volumes using a specific storage class:
+
+```yaml
+storageClass:
+  - gp2
+  - ebs-sc
+```
+</Accordion>
+
+<Accordion title="Volume sources (nfs, csi)">
+Match any volume with a given source type, or filter by source details:
+
+```yaml
+# Match any NFS volume
+nfs: {}
+
+# Match any CSI volume
+csi: {}
+
+# Match NFS volume with specific server and path
+nfs:
+  server: 192.168.200.90
+  path: /mnt/nfs
+
+# Match CSI volume using a specific driver
+csi:
+  driver: aws.efs.csi.driver
+```
+</Accordion>
+
+<Accordion title="volumeTypes">
+Match volumes by type:
+
+```yaml
+volumeTypes:
+  - emptyDir
+  - downwardAPI
+  - configmap
+  - cinder
+```
+</Accordion>
+
+<Accordion title="pvcLabels">
+Match volumes whose associated PVC has specific labels. All specified key/value pairs must be present (subset matching):
+
+```yaml
+# Match volumes whose PVC has environment: production
+pvcLabels:
+  environment: production
+```
+
+Example policy — snapshot only production volumes:
+
+```yaml
+volumePolicies:
+  - conditions:
+      pvcLabels:
+        environment: production
+    action:
+      type: snapshot
+```
+</Accordion>
+
+<Accordion title="pvcPhase">
+Match volumes based on their associated PVC's phase. Supported phases: `Pending`, `Bound`, `Lost`.
+
+```yaml
+# Skip volumes whose PVC is not yet bound
+pvcPhase:
+  - Pending
+
+# Back up only bound volumes
+pvcPhase:
+  - Bound
+```
+
+Combine with other conditions:
+
+```yaml
+volumePolicies:
+  - conditions:
+      pvcPhase:
+        - Pending
+      storageClass:
+        - gp2
+    action:
+      type: skip
+```
+</Accordion>
+
+#### VolumePolicy priority
+
+Resource filtering applies in the following priority order (highest to lowest):
+
+1. **Include/Exclude filters** (`--include-namespaces`, `--exclude-resources`, etc.) — resources filtered out here never reach VolumePolicy evaluation
+2. **VolumePolicy** — overrides all remaining filters for matched volumes
+3. **fs-backup opt-in/opt-out** (pod annotations `backup.velero.io/backup-volumes`)
+4. **`backup.Spec.SnapshotVolumes`**
+
+#### Volume policy examples
+
+<Accordion title="fs-backup for gp2-csi, snapshot for gp3-csi">
+```yaml
+version: v1
+volumePolicies:
+  - conditions:
+      storageClass:
+        - gp2-csi
+    action:
+      type: fs-backup
+  - conditions:
+      storageClass:
+        - gp3-csi
+    action:
+      type: snapshot
+```
+
+Outcome: Volume 1 (gp2-csi) → fs-backup; Volume 2 (gp3-csi) → snapshot.
+</Accordion>
+
+<Accordion title="Mixing volume policy with legacy opt-in annotations">
+```yaml
+version: v1
+volumePolicies:
+  - conditions:
+      storageClass:
+        - gp3-csi
+    action:
+      type: snapshot
+```
+
+With pod annotated `backup.velero.io/backup-volumes=volume-1`:
+
+Outcome: Volume 2 (gp3-csi) → snapshot via policy; Volume 1 → fs-backup via legacy annotation fallback (no matching policy action).
+</Accordion>
+
+<Accordion title="defaultVolumesToFSBackup as fallback">
+```yaml
+version: v1
+volumePolicies:
+  - conditions:
+      storageClass:
+        - gp2-csi
+    action:
+      type: fs-backup
+```
+
+With `--default-volumes-to-fs-backup` set on the backup:
+
+Outcome: Volume 1 (gp2-csi) → fs-backup via policy; Volume 2 (no matching policy) → fs-backup via `defaultVolumesToFSBackup` fallback.
+</Accordion>
+
+<Note>
+When using VolumePolicy, the recommendation is to use **either** the volume policy approach **or** the legacy opt-in/opt-out annotation approach — not both. Mixing the two can produce unexpected results.
+</Note>

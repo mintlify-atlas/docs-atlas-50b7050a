@@ -1,0 +1,254 @@
+---
+title: "Storage Locations"
+description: "Configure BackupStorageLocations and VolumeSnapshotLocations to control where Velero stores backups and volume snapshots."
+---
+
+Velero uses two custom resources to configure where backups and their associated persistent volume snapshots are stored: `BackupStorageLocation` (BSL) and `VolumeSnapshotLocation` (VSL).
+
+<CardGroup cols={2}>
+  <Card title="BackupStorageLocation" icon="database">
+    Defines a bucket or prefix within a bucket where all Velero backup metadata is stored, along with provider-specific fields like AWS region or Azure storage account.
+  </Card>
+  <Card title="VolumeSnapshotLocation" icon="camera">
+    Defined entirely by provider-specific fields (AWS region, Azure resource group, Portworx snapshot type, etc.) that control where volume snapshots are stored.
+  </Card>
+</CardGroup>
+
+You can pre-configure one or more `BackupStorageLocations` and one or more `VolumeSnapshotLocations`, then select at backup creation time which locations to use.
+
+## BackupStorageLocation
+
+A BSL points Velero to a bucket or prefix where it will store backup tarballs and metadata. Velero assumes exclusive control over the path you provide, so use a dedicated bucket or prefix. If you use a prefix, the rest of the bucket is safe to use for other purposes.
+
+### Creating a BSL
+
+```bash
+velero backup-location create backups-primary \
+    --provider aws \
+    --bucket velero-backups \
+    --config region=us-east-1 \
+    --default
+```
+
+The `--default` flag marks this as the location used when no BSL is specified at backup creation time. You can change the default at any time:
+
+```bash
+velero backup-location set backups-secondary --default
+```
+
+### Checking BSL Status
+
+A BSL is ready to use when its phase shows `Available`:
+
+```bash
+velero backup-location get
+```
+
+### Read-Only Mode
+
+You can place a BSL in read-only mode to prevent Velero from writing new backups to it while still allowing restores:
+
+```bash
+velero backup-location set <bsl-name> --access-mode=ReadOnly
+```
+
+This is useful for disaster recovery scenarios where you want to restore from a BSL that belongs to a different team or region without risking accidental overwrites.
+
+## VolumeSnapshotLocation
+
+A VSL defines where provider-native volume snapshots are stored. Unlike BSLs, VSLs do not reference an object storage bucket — they are defined entirely by provider-specific configuration such as region, resource group, or snapshot type.
+
+### Creating a VSL
+
+```bash
+velero snapshot-location create ebs-us-east-1 \
+    --provider aws \
+    --config region=us-east-1
+```
+
+## Multiple Locations
+
+### Multiple BSLs in Different Regions
+
+This example creates two BSLs in the same AWS account but in different regions, both using install-time credentials:
+
+```bash
+velero backup-location create backups-primary \
+    --provider aws \
+    --bucket velero-backups \
+    --config region=us-east-1 \
+    --default
+
+velero backup-location create backups-secondary \
+    --provider aws \
+    --bucket velero-backups \
+    --config region=us-west-1
+```
+
+At backup creation time, choose a specific location with `--storage-location`:
+
+```bash
+velero backup create full-cluster-backup
+# uses backups-primary (default)
+
+velero backup create full-cluster-alternate-location-backup \
+    --storage-location backups-secondary
+```
+
+### Multiple VSLs for Different Volume Types
+
+If your cluster has more than one type of persistent volume (for example, EBS and Portworx), you can configure a VSL for each provider and snapshot both in a single backup:
+
+```bash
+velero snapshot-location create ebs-us-east-1 \
+    --provider aws \
+    --config region=us-east-1
+
+velero snapshot-location create portworx-cloud \
+    --provider portworx \
+    --config type=cloud
+```
+
+Then pass both locations at backup creation time:
+
+```bash
+velero backup create full-cluster-backup \
+    --volume-snapshot-locations ebs-us-east-1,portworx-cloud
+```
+
+Because each provider only has one configured VSL in this example, Velero will automatically use them both without requiring explicit flags:
+
+```bash
+velero backup create full-cluster-backup
+```
+
+### Local and Cloud Snapshots (Portworx)
+
+For providers that support multiple snapshot destinations, you can have some backups go to local storage and others to the cloud:
+
+```bash
+velero snapshot-location create portworx-local \
+    --provider portworx \
+    --config type=local
+
+velero snapshot-location create portworx-cloud \
+    --provider portworx \
+    --config type=cloud
+```
+
+```bash
+velero backup create local-snapshot-backup \
+    --volume-snapshot-locations portworx-local
+
+velero backup create cloud-snapshot-backup \
+    --volume-snapshot-locations portworx-cloud
+```
+
+<Note>
+When you have multiple VSLs configured for the same provider, you must explicitly specify which one to use when creating a backup, or configure a default with the `--default-volume-snapshot-locations` server flag.
+</Note>
+
+## Credentials
+
+By default, all BSLs and VSLs use the credentials provided at install time, stored in the `cloud-credentials` secret in the Velero namespace.
+
+### Per-BSL Credentials
+
+To create a BSL that uses its own credentials:
+
+<Steps>
+  <Step title="Create the credentials secret">
+    ```bash
+    kubectl create secret generic -n velero credentials \
+      --from-file=bsl=</path/to/credentialsfile>
+    ```
+    This creates a secret named `credentials` with a key `bsl` containing your credentials file.
+  </Step>
+  <Step title="Create the BSL referencing the secret">
+    ```bash
+    velero backup-location create <bsl-name> \
+      --provider <provider> \
+      --bucket <bucket> \
+      --config region=<region> \
+      --credential=credentials=bsl
+    ```
+    The `--credential` flag takes the form `<secret-name>=<key-within-secret>`.
+  </Step>
+  <Step title="Verify the BSL is available">
+    ```bash
+    velero backup-location get
+    ```
+    The BSL is ready when the phase shows `Available`.
+  </Step>
+</Steps>
+
+### Per-VSL Credentials
+
+```bash
+kubectl create secret generic -n velero credentials \
+  --from-file=vsl=</path/to/credentialsfile>
+
+velero snapshot-location create <vsl-name> \
+  --provider <provider> \
+  --config region=<region> \
+  --credential=credentials=vsl
+```
+
+### Updating Credentials on Existing Locations
+
+To update the credentials used by an existing BSL:
+
+```bash
+velero backup-location set <bsl-name> \
+  --credential=<secret-name>=<key-within-secret>
+```
+
+To update the credentials used by an existing VSL:
+
+```bash
+velero snapshot-location set <vsl-name> \
+  --credential=<secret-name>=<key-within-secret>
+```
+
+<Note>
+Modifying the `cloud-credentials` secret directly will affect all locations that reference it. Use per-location credentials when you need isolated credential rotation.
+</Note>
+
+## Limitations
+
+<Warning>
+Volume snapshots are still limited by where your provider allows you to create snapshots. For example, AWS and Azure do not support creating a volume snapshot in a different region from the volume itself. Attempting this will cause the backup to fail.
+</Warning>
+
+- Each Velero backup has exactly one BSL and at most one VSL per volume provider. It is not possible to send a single backup to multiple BSLs simultaneously. To achieve redundancy, set up multiple scheduled backups with different storage locations.
+
+- Cross-provider snapshots are not supported. If your cluster has EBS and Portworx volumes but only an EBS VSL is configured, Velero will only snapshot the EBS volumes.
+
+- File System Backup (FSB) data is stored under a prefix in the main Velero bucket and follows the BSL selected at backup creation time.
+
+- Velero does not encrypt backup metadata or volume data itself. It relies on native encryption mechanisms in the object storage and snapshot systems. FSB backs up data at the filesystem level and sends it to Velero's object storage.
+
+- Multiple credentials support requires plugin support. All plugins maintained by the Velero team support per-location credentials. Third-party plugins may not.
+
+## Provider-Specific Notes
+
+<Accordion title="Azure AKS: Snapshots Outside Infrastructure Resource Group">
+If you are using Azure AKS, you may want to store volume snapshots outside the infrastructure resource group that is automatically created with your AKS cluster. Specify a `resourceGroup` in the VSL config section:
+
+```bash
+velero snapshot-location create azure-snapshots \
+  --provider azure \
+  --config resourceGroup=<your-resource-group>,apiTimeout=<timeout>
+```
+</Accordion>
+
+<Accordion title="Azure: Multiple Storage Accounts and Resource Groups">
+You can store Velero backups across multiple Azure storage accounts, resource groups, or subscriptions by specifying `storageAccount`, `resourceGroup`, and `subscriptionId` in the BSL config:
+
+```bash
+velero backup-location create azure-secondary \
+  --provider azure \
+  --bucket <container-name> \
+  --config storageAccount=<account>,resourceGroup=<rg>,subscriptionId=<sub>
+```
+</Accordion>

@@ -1,0 +1,70 @@
+---
+title: "Introduction"
+description: "Velero is an open-source tool for backing up, restoring, and migrating Kubernetes cluster resources and persistent volumes."
+---
+
+Velero (formerly Heptio Ark) gives you tools to back up and restore your Kubernetes cluster resources and persistent volumes. You can run Velero with a public cloud platform or on-premises.
+
+## What is Velero?
+
+Velero is an open-source Kubernetes backup and restore tool maintained by VMware Tanzu. It operates as two components working together: a CLI client that you run locally, and a server that runs inside your Kubernetes cluster. All backup, restore, and schedule operations are represented as Kubernetes custom resources (CRDs), stored in etcd and managed by Velero controllers running on the cluster.
+
+Because Velero integrates natively with the Kubernetes API, it can back up any resource your cluster manages — namespaces, deployments, services, configmaps, secrets, and persistent volumes — and restore them to the same cluster or a different one.
+
+## Key use cases
+
+<CardGroup cols={3}>
+  <Card title="Disaster recovery" icon="shield-halved">
+    Take on-demand or scheduled backups of your entire cluster or specific namespaces, and restore quickly after accidental deletion or data loss.
+  </Card>
+  <Card title="Cluster migration" icon="arrows-rotate">
+    Move workloads between clusters, cloud providers, or Kubernetes versions with full resource and volume portability.
+  </Card>
+  <Card title="Environment replication" icon="copy">
+    Snapshot your production state and restore it to development or staging clusters for testing, debugging, and CI workflows.
+  </Card>
+</CardGroup>
+
+## How Velero is structured
+
+Velero consists of two parts:
+
+- **A server** that runs on your Kubernetes cluster as a deployment, along with controllers that process backup and restore operations.
+- **A CLI client** (`velero`) that you install locally to interact with the server and create, describe, and delete backups and restores.
+
+All operations — backups, restores, schedules — are Kubernetes custom resources defined by Velero's CRDs. When you run a command like `velero backup create`, the CLI creates a `Backup` object in the cluster, and the Velero server's `BackupController` picks it up and executes it.
+
+Velero requires an object storage backend (such as AWS S3, Google Cloud Storage, or Azure Blob Storage) to store backup tarballs, and optionally integrates with volume snapshot APIs to snapshot persistent volumes.
+
+## Kubernetes version compatibility
+
+The following table lists supported Kubernetes versions for each Velero release.
+
+| Velero version | Expected Kubernetes compatibility | Tested on Kubernetes versions             |
+|----------------|-----------------------------------|-------------------------------------------|
+| 1.18           | 1.18 – latest                     | 1.33.7, 1.34.1, and 1.35.0               |
+| 1.17           | 1.18 – latest                     | 1.31.7, 1.32.3, 1.33.1, and 1.34.0       |
+| 1.16           | 1.18 – latest                     | 1.31.4, 1.32.3, and 1.33.0               |
+| 1.15           | 1.18 – latest                     | 1.28.8, 1.29.8, 1.30.4, and 1.31.1       |
+| 1.14           | 1.18 – latest                     | 1.27.9, 1.28.9, and 1.29.4               |
+
+<Note>
+  Velero supports IPv4, IPv6, and dual-stack environments. The maintainers test upgrade paths from the two previous minor releases before each new release. If you are using a Kubernetes version not listed above, perform testing before installing or upgrading.
+</Note>
+
+## Explore the documentation
+
+<CardGroup cols={2}>
+  <Card title="Quick start" icon="rocket" href="/quickstart">
+    Install the CLI, deploy the server, and take your first backup in minutes.
+  </Card>
+  <Card title="How Velero works" icon="gears" href="/how-velero-works">
+    Understand the CRD-based architecture, backup workflows, and restore process.
+  </Card>
+  <Card title="Installation guide" icon="download" href="/install/basic-install">
+    Configure storage providers and deploy Velero to your cluster.
+  </Card>
+  <Card title="Supported providers" icon="cloud" href="/install/supported-providers">
+    Browse official and community plugins for AWS, GCP, Azure, and more.
+  </Card>
+</CardGroup>

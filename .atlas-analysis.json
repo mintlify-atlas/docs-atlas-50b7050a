@@ -1,0 +1,135 @@
+{
+  "projectType": "infrastructure",
+  "projectName": "Velero",
+  "projectDescription": "Velero is an open-source tool for backing up, restoring, and migrating Kubernetes cluster resources and persistent volumes.",
+  "theme": "aspen",
+  "primaryColor": "#14a2de",
+  "lightColor": "#54bbe6",
+  "darkColor": "#d0eaf8",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "how-velero-works"
+            ]
+          },
+          {
+            "group": "Installation",
+            "pages": [
+              "install/basic-install",
+              "install/customize-installation",
+              "install/supported-providers",
+              "install/uninstalling"
+            ]
+          },
+          {
+            "group": "Backups",
+            "pages": [
+              "backups/backup-reference",
+              "backups/backup-hooks",
+              "backups/scheduled-backups",
+              "backups/resource-filtering"
+            ]
+          },
+          {
+            "group": "Restores",
+            "pages": [
+              "restores/restore-reference",
+              "restores/restore-hooks",
+              "restores/restore-resource-modifiers",
+              "restores/namespace-remapping"
+            ]
+          },
+          {
+            "group": "Storage & Volumes",
+            "pages": [
+              "storage/locations",
+              "storage/csi-snapshots",
+              "storage/file-system-backup",
+              "storage/volume-group-snapshots"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/performance-guidance",
+              "operations/node-agent-concurrency",
+              "operations/repository-maintenance",
+              "operations/troubleshooting"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Plugins & Extensibility",
+        "groups": [
+          {
+            "group": "Plugin System",
+            "pages": [
+              "plugins/overview",
+              "plugins/custom-plugins",
+              "plugins/backup-item-actions",
+              "plugins/restore-item-actions"
+            ]
+          },
+          {
+            "group": "API Reference",
+            "pages": [
+              "api/backup",
+              "api/restore",
+              "api/schedule",
+              "api/backup-storage-location"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "On-demand and scheduled Kubernetes cluster backups",
+    "Restore cluster resources and persistent volumes",
+    "Cluster migration between Kubernetes environments",
+    "CSI snapshot integration for storage-agnostic volume backups",
+    "File system backup using Kopia/Restic for any volume type",
+    "Plugin architecture for extending object and block storage support",
+    "Namespace remapping and resource filtering during restores",
+    "Backup hooks for pre/post backup operations",
+    "TTL-based backup expiration and garbage collection",
+    "Backup storage location management with multi-credential support"
+  ],
+  "publicApiSurface": [
+    "velero backup create",
+    "velero backup get",
+    "velero backup delete",
+    "velero backup describe",
+    "velero restore create",
+    "velero restore get",
+    "velero restore delete",
+    "velero restore describe",
+    "velero schedule create",
+    "velero schedule get",
+    "velero schedule delete",
+    "velero install",
+    "velero uninstall",
+    "velero plugin add",
+    "velero plugin remove",
+    "velero backup-location get",
+    "velero snapshot-location get",
+    "velero debug",
+    "BackupStorageLocation CRD",
+    "VolumeSnapshotLocation CRD",
+    "Backup CRD",
+    "Restore CRD",
+    "Schedule CRD",
+    "BackupItemAction plugin interface",
+    "RestoreItemAction plugin interface",
+    "ObjectStore plugin interface",
+    "VolumeSnapshotter plugin interface"
+  ]
+}

@@ -1,0 +1,228 @@
+---
+title: "Backup Hooks"
+description: "Execute commands in pod containers before or after a backup using Velero pre and post hooks, specified via pod annotations or the Backup spec."
+---
+
+Velero supports executing commands in containers in pods during a backup. Hooks allow you to run custom logic — such as flushing application buffers, freezing file systems, or quiescing databases — at precisely the right moment relative to when items are backed up.
+
+<Note>
+Hook commands are executed directly in containers using the pod exec API. They are **not** run inside a shell by default. If your command requires a shell, include a shell binary (e.g. `/bin/sh`) as the first element of the command array.
+</Note>
+
+---
+
+## Pre and Post Hooks
+
+When performing a backup, you can specify one or more commands to execute in a container in a pod:
+
+- **Pre hooks** — executed before any custom action processing for the pod's ItemBlock
+- **Post hooks** — executed after all custom actions and additional items for the pod's ItemBlock have been backed up
+
+<Info>
+As of Velero 1.15, related items are grouped into **ItemBlocks**. When an ItemBlock contains multiple pods (e.g. pods sharing an RWX volume), pre hooks run for **all pods** in the block, then items are backed up, then post hooks run for all pods.
+</Info>
+
+There are two ways to specify hooks:
+
+<CardGroup cols={2}>
+  <Card title="Pod Annotations" icon="tag">
+    Add annotations directly to the pod to define hooks. Useful when you own the workload manifest.
+  </Card>
+  <Card title="Backup Spec" icon="file-code">
+    Define hooks in the `Backup` resource spec. Useful for applying hooks without modifying workload manifests.
+  </Card>
+</CardGroup>
+
+---
+
+## Specifying Hooks via Pod Annotations
+
+### Pre-hook annotations
+
+| Annotation | Description |
+|------------|-------------|
+| `pre.hook.backup.velero.io/container` | Container to execute the command in. Defaults to the first container. Optional. |
+| `pre.hook.backup.velero.io/command` | Command to execute. Use a JSON array for multi-argument commands, e.g. `["/usr/bin/uname", "-a"]`. Optional. |
+| `pre.hook.backup.velero.io/on-error` | Behavior on non-zero exit code. Valid values: `Fail` (default), `Continue`. Optional. |
+| `pre.hook.backup.velero.io/timeout` | Maximum time to wait for the command. Defaults to `30s`. Optional. |
+
+### Post-hook annotations
+
+| Annotation | Description |
+|------------|-------------|
+| `post.hook.backup.velero.io/container` | Container to execute the command in. Defaults to the first container. Optional. |
+| `post.hook.backup.velero.io/command` | Command to execute. Use a JSON array for multi-argument commands. Optional. |
+| `post.hook.backup.velero.io/on-error` | Behavior on non-zero exit code. Valid values: `Fail` (default), `Continue`. Optional. |
+| `post.hook.backup.velero.io/timeout` | Maximum time to wait for the command. Defaults to `30s`. Optional. |
+
+### Annotation example: fsfreeze
+
+The following example adds pre and post hooks to nginx pods to freeze and unfreeze the file system, ensuring pending disk I/O completes before the snapshot:
+
+```bash
+kubectl annotate pod -n nginx-example -l app=nginx \
+    pre.hook.backup.velero.io/command='["/sbin/fsfreeze", "--freeze", "/var/log/nginx"]' \
+    pre.hook.backup.velero.io/container=fsfreeze \
+    post.hook.backup.velero.io/command='["/sbin/fsfreeze", "--unfreeze", "/var/log/nginx"]' \
+    post.hook.backup.velero.io/container=fsfreeze
+```
+
+After annotating, verify the hooks execute correctly:
+
+```bash
+velero backup create nginx-hook-test
+
+velero backup get nginx-hook-test
+velero backup logs nginx-hook-test | grep hookCommand
+```
+
+---
+
+## Specifying Hooks in the Backup Spec
+
+Hooks can be defined directly in the `Backup` resource under `spec.hooks.resources`. This approach lets you apply hooks across pods matching namespace, resource, and label selector rules without modifying pod manifests.
+
+```yaml
+apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: my-backup
+  namespace: velero
+spec:
+  hooks:
+    resources:
+      - name: my-hook
+        includedNamespaces:
+          - nginx-example
+        excludedNamespaces: []
+        includedResources:
+          - pods
+        excludedResources: []
+        labelSelector:
+          matchLabels:
+            app: nginx
+        pre:
+          - exec:
+              container: fsfreeze
+              command:
+                - /sbin/fsfreeze
+                - --freeze
+                - /var/log/nginx
+              onError: Fail
+              timeout: 30s
+        post:
+          - exec:
+              container: fsfreeze
+              command:
+                - /sbin/fsfreeze
+                - --unfreeze
+                - /var/log/nginx
+              onError: Fail
+              timeout: 30s
+```
+
+### Hook spec fields
+
+| Field | Description |
+|-------|-------------|
+| `name` | Name of this hook spec (required) |
+| `includedNamespaces` | Namespaces this hook applies to. Empty means all namespaces. |
+| `excludedNamespaces` | Namespaces this hook does not apply to. |
+| `includedResources` | Resource types this hook applies to. Empty means all resources. |
+| `excludedResources` | Resource types this hook does not apply to. |
+| `labelSelector` | If specified, only resources matching this selector get the hook. |
+| `pre` | List of `BackupResourceHook` objects to run before backup. |
+| `post` | List of `BackupResourceHook` objects to run after backup. |
+
+### ExecHook fields
+
+| Field | Description |
+|-------|-------------|
+| `container` | Container to run the command in. Defaults to the pod's first container. |
+| `command` | Command and arguments to execute (array, minimum 1 item). |
+| `onError` | `Fail` (default) or `Continue` on non-zero exit code. |
+| `timeout` | Maximum duration to wait. Defaults to `30s`. |
+
+---
+
+## Hook Command Examples
+
+### Multiple commands in a single hook
+
+Wrap commands in a shell to chain multiple operations:
+
+```bash
+pre.hook.backup.velero.io/command='["/bin/bash", "-c", "echo hello > hello.txt && echo goodbye > goodbye.txt"]'
+```
+
+### Using environment variables
+
+To reference environment variables from a pod, include a shell in the command. For example, using `MYSQL_ROOT_PASSWORD` defined in a pod named `mysql`:
+
+```yaml
+pre:
+  - exec:
+      container: mysql
+      command:
+        - /bin/sh
+        - -c
+        - mysql --password=$MYSQL_ROOT_PASSWORD -e "FLUSH TABLES WITH READ LOCK"
+      onError: Fail
+```
+
+<Note>
+The container must include the shell binary you reference (e.g. `/bin/sh`, `/bin/bash`).
+</Note>
+
+### Flush and lock a MySQL database
+
+```yaml
+pre:
+  - exec:
+      container: mysql
+      command:
+        - /bin/sh
+        - -c
+        - mysql --password=$MYSQL_ROOT_PASSWORD -e "FLUSH TABLES WITH READ LOCK"
+      onError: Fail
+      timeout: 60s
+post:
+  - exec:
+      container: mysql
+      command:
+        - /bin/sh
+        - -c
+        - mysql --password=$MYSQL_ROOT_PASSWORD -e "UNLOCK TABLES"
+      onError: Continue
+      timeout: 60s
+```
+
+---
+
+## Hook Error Behavior
+
+The `onError` field controls what Velero does when a hook command exits with a non-zero code:
+
+| Value | Behavior |
+|-------|----------|
+| `Fail` | Hook is considered failed. Velero stops executing subsequent hooks for this resource. The backup status is set to `PartiallyFailed`. |
+| `Continue` | The error is noted but Velero continues executing remaining hooks. The backup status is set to `PartiallyFailed`. |
+
+---
+
+## Viewing Hook Execution Results
+
+After a backup completes, use `velero backup describe` to view hook execution statistics:
+
+```bash
+velero backup describe <backup-name>
+```
+
+The output includes a summary of hook execution:
+
+```
+HooksAttempted:   1
+HooksFailed:      0
+```
+
+Detailed failure reasons (if any) appear in the `Errors` section of the describe output.

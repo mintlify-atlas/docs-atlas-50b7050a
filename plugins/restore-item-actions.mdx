@@ -1,0 +1,335 @@
+---
+title: "Restore Item Actions"
+description: "How RestoreItemActions work, the Go interface definition, and how to implement one to run custom logic on each item during restore."
+---
+
+A **RestoreItemAction** (RIA) is a plugin that executes custom logic on each Kubernetes resource item as it is being restored into the cluster. Velero calls the action for every item that matches the action's resource selector before applying the item to the cluster.
+
+Use cases include:
+- Rewriting resource references (e.g., updating image registry URLs)
+- Mapping resources to different namespaces or names
+- Injecting sidecar containers or init containers into restored Pods
+- Skipping restoration of specific resources based on runtime conditions
+- Triggering asynchronous post-restore operations (e.g., waiting for a data mover to finish)
+- Adding or modifying labels and annotations on restored resources
+
+## Interface Versions
+
+Velero has two versions of the RestoreItemAction interface. **v2 is the current interface** and is recommended for all new plugins. v1 is retained for backward compatibility.
+
+<Tabs>
+  <Tab title="v2 (current)">
+    **Package:** `github.com/vmware-tanzu/velero/pkg/plugin/velero/restoreitemaction/v2`
+
+    ```go
+    // RestoreItemAction is an actor that performs an operation on an individual item being restored.
+    type RestoreItemAction interface {
+        // Name returns the name of this RIA. Velero's plugin infrastructure implements
+        // this directly rather than delegating to the RPC plugin, returning the name
+        // the plugin was registered under. Plugins must implement this to satisfy the interface.
+        Name() string
+
+        // AppliesTo returns information about which resources this action should be invoked for.
+        // A RestoreItemAction's Execute function will only be invoked on items that match the
+        // returned selector. A zero-valued ResourceSelector matches all resources.
+        AppliesTo() (velero.ResourceSelector, error)
+
+        // Execute allows the ItemAction to perform arbitrary logic with the item being restored,
+        // including mutating the item itself prior to restore. The return struct includes the
+        // item (modified or unmodified), additional related items to restore, an optional
+        // OperationID for async operations, a bool indicating whether to wait for additional
+        // items to be ready, and an optional timeout for that wait period.
+        Execute(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error)
+
+        // Progress allows the RestoreItemAction to report on progress of an asynchronous action.
+        Progress(operationID string, restore *api.Restore) (velero.OperationProgress, error)
+
+        // Cancel allows the RestoreItemAction to cancel an asynchronous action (if possible).
+        Cancel(operationID string, restore *api.Restore) error
+
+        // AreAdditionalItemsReady reports whether the additional items previously returned
+        // by Execute() are ready. Returns true when all items are ready.
+        AreAdditionalItemsReady(additionalItems []velero.ResourceIdentifier, restore *api.Restore) (bool, error)
+    }
+    ```
+  </Tab>
+  <Tab title="v1 (legacy)">
+    **Package:** `github.com/vmware-tanzu/velero/pkg/plugin/velero/restoreitemaction/v1`
+
+    ```go
+    // RestoreItemAction is an actor that performs an operation on an individual item being restored.
+    type RestoreItemAction interface {
+        // AppliesTo returns information about which resources this action should be invoked for.
+        // A zero-valued ResourceSelector matches all resources.
+        AppliesTo() (velero.ResourceSelector, error)
+
+        // Execute allows the ItemAction to perform arbitrary logic with the item being restored,
+        // including mutating the item itself prior to restore. Returns the item (modified or
+        // unmodified) and optional additional items to restore, or an error.
+        Execute(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error)
+    }
+    ```
+
+    <Note>
+    v1 does not support asynchronous operations or `WaitForAdditionalItems`. For new plugins, implement v2.
+    </Note>
+  </Tab>
+</Tabs>
+
+## Input and Output Types
+
+Unlike BackupItemAction, the RestoreItemAction `Execute` method uses structured input and output types.
+
+### `RestoreItemActionExecuteInput`
+
+```go
+type RestoreItemActionExecuteInput struct {
+    // Item is the item being restored. It may have been mutated by previous
+    // RestoreItemAction plugins in the chain.
+    Item runtime.Unstructured
+
+    // ItemFromBackup is the item as it exists in the pristine backup,
+    // before any restore item action processing.
+    ItemFromBackup runtime.Unstructured
+
+    // Restore is the Restore resource being processed.
+    Restore *api.Restore
+}
+```
+
+### `RestoreItemActionExecuteOutput`
+
+```go
+type RestoreItemActionExecuteOutput struct {
+    // UpdatedItem is the item to restore (the original or a mutated copy).
+    UpdatedItem runtime.Unstructured
+
+    // AdditionalItems is a list of additional related items that should also be restored.
+    AdditionalItems []ResourceIdentifier
+
+    // SkipRestore tells Velero to stop executing further actions on this item
+    // and skip the restore step entirely. When true, AdditionalItems is ignored.
+    SkipRestore bool
+
+    // OperationID identifies an ongoing async action. If empty, no async operation is in progress.
+    OperationID string
+
+    // WaitForAdditionalItems determines whether Velero waits for AreAdditionalItemsReady
+    // to return true before restoring this item.
+    WaitForAdditionalItems bool
+
+    // AdditionalItemsReadyTimeout overrides the server's default timeout for waiting
+    // on additional items to become ready.
+    AdditionalItemsReadyTimeout time.Duration
+}
+```
+
+**Constructor and fluent helpers:**
+
+```go
+// Create a basic output with the item unchanged
+output := velero.NewRestoreItemActionExecuteOutput(item)
+
+// Skip restoring this item entirely
+output = output.WithoutRestore()
+
+// Attach an async operationID
+output = output.WithOperationID("my-operation-123")
+
+// Wait for additional items before restoring this one
+output = output.WithItemsWait()
+```
+
+## Method Reference
+
+### `Name() string`
+
+Returns the registered name of this plugin. The Velero infrastructure provides this without an RPC call, but you must implement the method to satisfy the interface.
+
+```go
+func (r *MyRestoreItemAction) Name() string {
+    return "example.io/my-restore-action"
+}
+```
+
+### `AppliesTo() (velero.ResourceSelector, error)`
+
+Returns a `ResourceSelector` specifying which resource types and namespaces this action applies to. A zero-valued `ResourceSelector{}` matches everything.
+
+**`ResourceSelector` fields:**
+
+<ParamField body="IncludedNamespaces" type="[]string">
+  Namespaces to include. A nil or empty slice matches all namespaces.
+</ParamField>
+
+<ParamField body="ExcludedNamespaces" type="[]string">
+  Namespaces to exclude from `IncludedNamespaces`.
+</ParamField>
+
+<ParamField body="IncludedResources" type="[]string">
+  Resource types to include. May be full names, abbreviations, or group-qualified. A nil or empty slice matches all resources.
+</ParamField>
+
+<ParamField body="ExcludedResources" type="[]string">
+  Resource types to exclude from `IncludedResources`.
+</ParamField>
+
+<ParamField body="LabelSelector" type="string">
+  A label selector string to filter individual resources.
+</ParamField>
+
+**Example — run only on `PersistentVolumeClaims`:**
+
+```go
+func (r *MyRestoreItemAction) AppliesTo() (velero.ResourceSelector, error) {
+    return velero.ResourceSelector{
+        IncludedResources: []string{"persistentvolumeclaims"},
+    }, nil
+}
+```
+
+### `Execute(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error)`
+
+The core method. Called once per matching item during restore execution.
+
+**Example — rewrite a container image registry:**
+
+```go
+func (r *MyRestoreItemAction) Execute(
+    input *velero.RestoreItemActionExecuteInput,
+) (*velero.RestoreItemActionExecuteOutput, error) {
+    r.log.Info("Executing MyRestoreItemAction")
+
+    pod := &corev1.Pod{}
+    if err := runtime.DefaultUnstructuredConverter.FromUnstructured(
+        input.Item.UnstructuredContent(), pod,
+    ); err != nil {
+        return nil, errors.Wrap(err, "failed to convert item to Pod")
+    }
+
+    for i, container := range pod.Spec.Containers {
+        pod.Spec.Containers[i].Image = strings.Replace(
+            container.Image,
+            "old-registry.example.io",
+            "new-registry.example.io",
+            1,
+        )
+    }
+
+    res, err := runtime.DefaultUnstructuredConverter.ToUnstructured(pod)
+    if err != nil {
+        return nil, errors.Wrap(err, "failed to convert Pod back to unstructured")
+    }
+
+    return velero.NewRestoreItemActionExecuteOutput(
+        &unstructured.Unstructured{Object: res},
+    ), nil
+}
+```
+
+**Example — skip restoring a resource:**
+
+```go
+func (r *MyRestoreItemAction) Execute(
+    input *velero.RestoreItemActionExecuteInput,
+) (*velero.RestoreItemActionExecuteOutput, error) {
+    // Skip restoration of items with a specific annotation
+    if _, ok := input.Item.GetAnnotations()["backup.example.io/skip-restore"]; ok {
+        return velero.NewRestoreItemActionExecuteOutput(input.Item).WithoutRestore(), nil
+    }
+    return velero.NewRestoreItemActionExecuteOutput(input.Item), nil
+}
+```
+
+**Example — restore additional related items:**
+
+```go
+func (r *MyRestoreItemAction) Execute(
+    input *velero.RestoreItemActionExecuteInput,
+) (*velero.RestoreItemActionExecuteOutput, error) {
+    output := velero.NewRestoreItemActionExecuteOutput(input.Item)
+
+    output.AdditionalItems = []velero.ResourceIdentifier{
+        {
+            GroupResource: schema.GroupResource{Group: "", Resource: "configmaps"},
+            Namespace:     input.Item.GetNamespace(),
+            Name:          input.Item.GetName() + "-config",
+        },
+    }
+
+    return output, nil
+}
+```
+
+### `Progress(operationID string, restore *api.Restore) (velero.OperationProgress, error)`
+
+Called periodically by Velero when an async operation is in progress. Return an `OperationProgress` struct reflecting the current state. If your plugin does not support async operations:
+
+```go
+func (r *MyRestoreItemAction) Progress(
+    operationID string,
+    restore *api.Restore,
+) (velero.OperationProgress, error) {
+    return velero.OperationProgress{}, riav2.AsyncOperationsNotSupportedError()
+}
+```
+
+### `Cancel(operationID string, restore *api.Restore) error`
+
+Called when the async operation wait timeout is reached. Implement cancellation if your backend supports it. If not, return `nil`.
+
+### `AreAdditionalItemsReady(additionalItems []velero.ResourceIdentifier, restore *api.Restore) (bool, error)`
+
+Called by Velero when `WaitForAdditionalItems` is `true` in the `Execute` output. Return `true` when all additional items are ready to proceed with restoring the primary item.
+
+```go
+func (r *MyRestoreItemAction) AreAdditionalItemsReady(
+    additionalItems []velero.ResourceIdentifier,
+    restore *api.Restore,
+) (bool, error) {
+    // Check each additional item's readiness
+    for _, item := range additionalItems {
+        ready, err := r.checkItemReady(item)
+        if err != nil {
+            return false, err
+        }
+        if !ready {
+            return false, nil
+        }
+    }
+    return true, nil
+}
+```
+
+## Registration
+
+Register a v2 RestoreItemAction in your plugin's `main()`:
+
+```go
+framework.NewServer().
+    RegisterRestoreItemActionV2("example.io/my-restore-action", newMyRestoreItemAction).
+    Serve()
+```
+
+To register multiple actions at once:
+
+```go
+framework.NewServer().
+    RegisterRestoreItemActionsV2(map[string]framework.HandlerInitializer{
+        "example.io/action-one": newActionOne,
+        "example.io/action-two": newActionTwo,
+    }).
+    Serve()
+```
+
+## Helper Functions
+
+The `riav2` package provides two error constructor helpers:
+
+```go
+// Return when async operations are not supported
+riav2.AsyncOperationsNotSupportedError()
+
+// Return when an unrecognized operationID is passed
+riav2.InvalidOperationIDError(operationID)
+```

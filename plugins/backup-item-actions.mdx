@@ -1,0 +1,309 @@
+---
+title: "Backup Item Actions"
+description: "How BackupItemActions work, the Go interface definition, and how to implement one to run custom logic on each item during backup."
+---
+
+A **BackupItemAction** (BIA) is a plugin that executes custom logic on each Kubernetes resource item as it is being written into a backup. Velero calls the action for every item that matches the action's resource selector before writing it to the backup tarball.
+
+Use cases include:
+- Adding annotations or labels to items before they are stored
+- Collecting related resources that should be backed up alongside an item (e.g., backing up a Secret referenced by a Deployment)
+- Initiating an asynchronous external operation (e.g., triggering a database dump) and waiting for it to complete before finalizing the backup
+- Filtering or sanitizing sensitive data within a resource before it is persisted
+
+## Interface Versions
+
+Velero has two versions of the BackupItemAction interface. **v2 is the current interface** and is recommended for all new plugins. v1 is retained for backward compatibility.
+
+<Tabs>
+  <Tab title="v2 (current)">
+    **Package:** `github.com/vmware-tanzu/velero/pkg/plugin/velero/backupitemaction/v2`
+
+    ```go
+    // BackupItemAction is an actor that performs an operation on an individual item being backed up.
+    type BackupItemAction interface {
+        // Name returns the name of this BIA. Velero's plugin infrastructure implements
+        // this directly rather than delegating to the RPC plugin, returning the name
+        // the plugin was registered under. Plugins must implement this to satisfy the interface.
+        Name() string
+
+        // AppliesTo returns information about which resources this action should be invoked for.
+        // A BackupItemAction's Execute function will only be invoked on items that match the returned
+        // selector. A zero-valued ResourceSelector matches all resources.
+        AppliesTo() (velero.ResourceSelector, error)
+
+        // Execute allows the BackupItemAction to perform arbitrary logic with the item being backed up,
+        // including mutating the item itself prior to backup. Returns:
+        //   - the item (unmodified or modified)
+        //   - an optional slice of ResourceIdentifiers for additional items to back up now
+        //   - an optional operationID for asynchronous operations
+        //   - a second slice of ResourceIdentifiers for items to back up after async operations complete
+        //   - an error
+        //
+        // Note: async operations are not supported during Finalize phases. Check
+        // backup.Status.Phase before initiating operations.
+        Execute(item runtime.Unstructured, backup *api.Backup) (
+            runtime.Unstructured,
+            []velero.ResourceIdentifier,
+            string,
+            []velero.ResourceIdentifier,
+            error,
+        )
+
+        // Progress allows the BackupItemAction to report on progress of an asynchronous action.
+        Progress(operationID string, backup *api.Backup) (velero.OperationProgress, error)
+
+        // Cancel allows the BackupItemAction to cancel an asynchronous action (if possible).
+        // Called when the wait timeout for asynchronous actions has been reached.
+        Cancel(operationID string, backup *api.Backup) error
+    }
+    ```
+  </Tab>
+  <Tab title="v1 (legacy)">
+    **Package:** `github.com/vmware-tanzu/velero/pkg/plugin/velero/backupitemaction/v1`
+
+    ```go
+    // BackupItemAction is an actor that performs an operation on an individual item being backed up.
+    type BackupItemAction interface {
+        // AppliesTo returns information about which resources this action should be invoked for.
+        // A zero-valued ResourceSelector matches all resources.
+        AppliesTo() (velero.ResourceSelector, error)
+
+        // Execute allows the ItemAction to perform arbitrary logic with the item being backed up,
+        // including mutating the item itself prior to backup. Returns the item (unmodified or
+        // modified), plus an optional slice of ResourceIdentifiers for additional related items
+        // that should also be backed up.
+        Execute(item runtime.Unstructured, backup *api.Backup) (
+            runtime.Unstructured,
+            []velero.ResourceIdentifier,
+            error,
+        )
+    }
+    ```
+
+    <Note>
+    v1 does not support asynchronous operations. For new plugins, implement v2.
+    </Note>
+  </Tab>
+</Tabs>
+
+## Method Reference
+
+### `Name() string`
+
+Returns the registered name of this plugin. You do not need to implement any specific logic here — the Velero infrastructure returns the name used at registration time and does not delegate this call over RPC. However, the method must be present to satisfy the interface.
+
+```go
+func (b *MyBackupItemAction) Name() string {
+    return "example.io/my-backup-action"
+}
+```
+
+### `AppliesTo() (velero.ResourceSelector, error)`
+
+Returns a `ResourceSelector` that tells Velero which resources this action should run against. The `Execute` method is only called for items that match this selector. A zero-valued `ResourceSelector{}` matches all resources.
+
+**`ResourceSelector` fields:**
+
+<ParamField body="IncludedNamespaces" type="[]string">
+  Namespaces to include. A nil or empty slice matches all namespaces.
+</ParamField>
+
+<ParamField body="ExcludedNamespaces" type="[]string">
+  Namespaces to exclude from `IncludedNamespaces`.
+</ParamField>
+
+<ParamField body="IncludedResources" type="[]string">
+  Resource types to include. May be full names (`services`), abbreviations (`svc`), or group-qualified (`ingresses.extensions`). A nil or empty slice matches all resources.
+</ParamField>
+
+<ParamField body="ExcludedResources" type="[]string">
+  Resource types to exclude from `IncludedResources`.
+</ParamField>
+
+<ParamField body="LabelSelector" type="string">
+  A string label selector (parsed by `k8s.io/apimachinery/pkg/labels`) to match individual resources.
+</ParamField>
+
+**Example — run only on Pods in the `production` namespace:**
+
+```go
+func (b *MyBackupItemAction) AppliesTo() (velero.ResourceSelector, error) {
+    return velero.ResourceSelector{
+        IncludedNamespaces: []string{"production"},
+        IncludedResources:  []string{"pods"},
+    }, nil
+}
+```
+
+**Example — run on all resources:**
+
+```go
+func (b *MyBackupItemAction) AppliesTo() (velero.ResourceSelector, error) {
+    return velero.ResourceSelector{}, nil
+}
+```
+
+### `Execute(item runtime.Unstructured, backup *api.Backup) (...)`
+
+The core method. Velero calls this once per matching item during backup execution.
+
+**Parameters:**
+
+<ParamField body="item" type="runtime.Unstructured">
+  The Kubernetes resource being backed up, as an unstructured object. You can read or mutate it using the `unstructured` package helpers.
+</ParamField>
+
+<ParamField body="backup" type="*api.Backup">
+  The `Backup` resource being processed. Use this to inspect backup settings (e.g., `backup.Status.Phase`) before initiating asynchronous operations.
+</ParamField>
+
+**v2 return values:**
+
+<ResponseField name="updatedItem" type="runtime.Unstructured">
+  The item as it should be stored in the backup. Return the original item unmodified, or return a mutated copy.
+</ResponseField>
+
+<ResponseField name="additionalItems" type="[]velero.ResourceIdentifier">
+  Additional related Kubernetes resources that should be backed up immediately alongside this item.
+</ResponseField>
+
+<ResponseField name="operationID" type="string">
+  An identifier for an asynchronous operation. If non-empty, Velero will call `Progress` periodically to check completion. Return an empty string for synchronous actions.
+</ResponseField>
+
+<ResponseField name="postOperationItems" type="[]velero.ResourceIdentifier">
+  Items to back up after all asynchronous operations complete. Only meaningful when `operationID` is non-empty.
+</ResponseField>
+
+<ResponseField name="error" type="error">
+  Return a non-nil error to fail the backup of this item.
+</ResponseField>
+
+**Example — add an annotation to every matching Pod:**
+
+```go
+func (b *MyBackupItemAction) Execute(
+    item runtime.Unstructured,
+    backup *api.Backup,
+) (runtime.Unstructured, []velero.ResourceIdentifier, string, []velero.ResourceIdentifier, error) {
+    b.log.Info("Executing MyBackupItemAction")
+
+    annotations := item.GetAnnotations()
+    if annotations == nil {
+        annotations = make(map[string]string)
+    }
+    annotations["backup.example.io/processed-at"] = time.Now().UTC().Format(time.RFC3339)
+    item.SetAnnotations(annotations)
+
+    return item, nil, "", nil, nil
+}
+```
+
+**Example — collect a related Secret alongside each Deployment:**
+
+```go
+func (b *MyBackupItemAction) Execute(
+    item runtime.Unstructured,
+    backup *api.Backup,
+) (runtime.Unstructured, []velero.ResourceIdentifier, string, []velero.ResourceIdentifier, error) {
+    metadata, err := meta.Accessor(item)
+    if err != nil {
+        return nil, nil, "", nil, err
+    }
+
+    additionalItems := []velero.ResourceIdentifier{
+        {
+            GroupResource: schema.GroupResource{Group: "", Resource: "secrets"},
+            Namespace:     metadata.GetNamespace(),
+            Name:          metadata.GetName() + "-credentials",
+        },
+    }
+
+    return item, additionalItems, "", nil, nil
+}
+```
+
+### `Progress(operationID string, backup *api.Backup) (velero.OperationProgress, error)`
+
+Only relevant for plugins that initiate asynchronous operations. Velero calls this periodically while waiting for the operation to complete.
+
+**`OperationProgress` fields:**
+
+<ResponseField name="Completed" type="bool">
+  Set to `true` when the operation has finished (successfully or with failure).
+</ResponseField>
+
+<ResponseField name="Err" type="string">
+  Set to a non-empty string when the operation failed.
+</ResponseField>
+
+<ResponseField name="NCompleted" type="int64">
+  Units of work completed so far.
+</ResponseField>
+
+<ResponseField name="NTotal" type="int64">
+  Total units of work. Should equal `NCompleted` on success.
+</ResponseField>
+
+<ResponseField name="OperationUnits" type="string">
+  Label for the unit (e.g., `"bytes"`).
+</ResponseField>
+
+<ResponseField name="Description" type="string">
+  Human-readable status description.
+</ResponseField>
+
+<ResponseField name="Started" type="time.Time">
+  When the operation started. Return `time.Unix(0, 0)` if unknown.
+</ResponseField>
+
+<ResponseField name="Updated" type="time.Time">
+  When the status was last updated.
+</ResponseField>
+
+If your plugin does not support async operations, return an error from this method using the helper:
+
+```go
+func (b *MyBackupItemAction) Progress(operationID string, backup *api.Backup) (velero.OperationProgress, error) {
+    return velero.OperationProgress{}, biav2.AsyncOperationsNotSupportedError()
+}
+```
+
+### `Cancel(operationID string, backup *api.Backup) error`
+
+Called by Velero if the asynchronous operation wait timeout is exceeded. Implement cancellation logic here if your backend supports it. If not, simply return `nil` — cancellation is optional.
+
+## Registration
+
+Register a v2 BackupItemAction in your plugin's `main()`:
+
+```go
+framework.NewServer().
+    RegisterBackupItemActionV2("example.io/my-backup-action", newMyBackupItemAction).
+    Serve()
+```
+
+To register multiple actions:
+
+```go
+framework.NewServer().
+    RegisterBackupItemActionsV2(map[string]framework.HandlerInitializer{
+        "example.io/action-one": newActionOne,
+        "example.io/action-two": newActionTwo,
+    }).
+    Serve()
+```
+
+## Helper Functions
+
+The `biav2` package provides two error constructor helpers:
+
+```go
+// Return this when your plugin does not support async operations
+// but Progress or Cancel is called.
+biav2.AsyncOperationsNotSupportedError()
+
+// Return this when an unrecognized operationID is passed to Progress or Cancel.
+biav2.InvalidOperationIDError(operationID)
+```

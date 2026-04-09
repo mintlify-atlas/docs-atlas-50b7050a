@@ -1,0 +1,375 @@
+---
+title: "Backup API"
+description: "Complete API reference for the Velero Backup custom resource, including all spec and status fields with types and descriptions."
+---
+
+The `Backup` custom resource represents a point-in-time snapshot of a Kubernetes cluster's state, including API objects and optionally associated persistent volume snapshots.
+
+- **API Group:** `velero.io/v1`
+- **Kind:** `Backup`
+- **Short name:** none (use `kubectl get backups.velero.io`)
+- **Scope:** Namespaced (must be in the Velero server namespace)
+
+## Minimal Example
+
+```yaml
+apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: my-backup
+  namespace: velero
+spec:
+  storageLocation: default
+  ttl: 720h0m0s
+```
+
+## Full Example
+
+```yaml
+apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: production-backup
+  namespace: velero
+spec:
+  storageLocation: aws-primary
+  volumeSnapshotLocations:
+    - aws-primary
+  ttl: 720h0m0s
+  includedNamespaces:
+    - production
+    - staging
+  excludedNamespaces:
+    - kube-system
+  includedResources:
+    - "*"
+  excludedResources:
+    - storageclasses.storage.k8s.io
+  labelSelector:
+    matchLabels:
+      backup: "true"
+  snapshotVolumes: true
+  defaultVolumesToFsBackup: false
+  snapshotMoveData: false
+  includeClusterResources: true
+  csiSnapshotTimeout: 10m
+  itemOperationTimeout: 4h
+  orderedResources:
+    pods: production/api-0,production/api-1
+    persistentvolumes: pvc-abc123,pvc-def456
+  hooks:
+    resources:
+      - name: pre-backup-hook
+        includedNamespaces:
+          - production
+        includedResources:
+          - pods
+        labelSelector:
+          matchLabels:
+            app: database
+        pre:
+          - exec:
+              container: database
+              command: ["/bin/bash", "-c", "pg_dump > /backup/dump.sql"]
+              onError: Fail
+              timeout: 60s
+        post:
+          - exec:
+              container: database
+              command: ["/bin/bash", "-c", "rm /backup/dump.sql"]
+              onError: Continue
+              timeout: 10s
+```
+
+## Spec Fields
+
+<ParamField body="storageLocation" type="string">
+  The name of the `BackupStorageLocation` where the backup tarball and logs will be stored. If empty, the default storage location is used.
+</ParamField>
+
+<ParamField body="volumeSnapshotLocations" type="[]string">
+  A list of `VolumeSnapshotLocation` names where volume snapshots will be stored. If unspecified, the default snapshot location is used.
+</ParamField>
+
+<ParamField body="ttl" type="metav1.Duration">
+  How long to retain this backup before it is eligible for garbage collection. Expressed as a Go duration string (e.g., `720h0m0s` for 30 days). Defaults to the server's `--default-backup-ttl` flag value (30 days).
+</ParamField>
+
+<ParamField body="includedNamespaces" type="[]string">
+  Namespaces to include in the backup. Accepts glob patterns (`*`, `?`, `[abc]`). If empty, all namespaces are included. `'*'` alone is equivalent to all namespaces.
+</ParamField>
+
+<ParamField body="excludedNamespaces" type="[]string">
+  Namespaces to exclude from the backup. Accepts glob patterns. Takes precedence over `includedNamespaces`.
+</ParamField>
+
+<ParamField body="includedResources" type="[]string">
+  Resource type names to include. May be short names (`po`), full names (`pods`), or group-qualified (`ingresses.extensions`). If empty, all resources are included.
+</ParamField>
+
+<ParamField body="excludedResources" type="[]string">
+  Resource type names to exclude. Takes precedence over `includedResources`.
+</ParamField>
+
+<ParamField body="includedClusterScopedResources" type="[]string">
+  Cluster-scoped resource type names to include. Set to `["*"]` to include all cluster-scoped resources. Defaults to empty (only related cluster-scoped resources are included). Cannot be used with `includedResources`, `excludedResources`, or `includeClusterResources`.
+</ParamField>
+
+<ParamField body="excludedClusterScopedResources" type="[]string">
+  Cluster-scoped resource type names to exclude. Set to `["*"]` to exclude all cluster-scoped resources. Cannot be used with `includedResources`, `excludedResources`, or `includeClusterResources`.
+</ParamField>
+
+<ParamField body="includedNamespaceScopedResources" type="[]string">
+  Namespace-scoped resource type names to include. Defaults to all namespace-scoped resources (`["*"]`). Cannot be used with `includedResources`, `excludedResources`, or `includeClusterResources`.
+</ParamField>
+
+<ParamField body="excludedNamespaceScopedResources" type="[]string">
+  Namespace-scoped resource type names to exclude. Set to `["*"]` to exclude all namespace-scoped resources. Cannot be used with `includedResources`, `excludedResources`, or `includeClusterResources`.
+</ParamField>
+
+<ParamField body="includeClusterResources" type="*bool">
+  Whether to include cluster-scoped resources. `true` includes all cluster-scoped resources (subject to include/exclude filters). `false` excludes all cluster-scoped resources. `null` (unset) includes cluster-scoped resources only if all namespaces are included with no exclusions — otherwise only cluster-scoped resources associated with included namespace-scoped resources (e.g., PVs for included PVCs) are backed up.
+</ParamField>
+
+<ParamField body="labelSelector" type="*metav1.LabelSelector">
+  A Kubernetes label selector. Only objects matching this selector are included in the backup. Cannot be used together with `orLabelSelectors`.
+</ParamField>
+
+<ParamField body="orLabelSelectors" type="[]*metav1.LabelSelector">
+  A list of label selectors joined by OR logic. An object matching any one selector is included. Cannot be used together with `labelSelector`.
+</ParamField>
+
+<ParamField body="snapshotVolumes" type="*bool">
+  Whether to take cloud-provider volume snapshots of PersistentVolumes. `true` always snapshots. `false` never snapshots. `null` (unset) snapshots if a VolumeSnapshotter plugin is configured.
+</ParamField>
+
+<ParamField body="defaultVolumesToFsBackup" type="*bool">
+  Whether to use file-system-level backup (via node-agent) for all pod volumes by default, instead of cloud snapshots.
+</ParamField>
+
+<ParamField body="snapshotMoveData" type="*bool">
+  Whether to move snapshot data after creation (CSI data movement). If `true`, Velero initiates a data movement operation after the snapshot is created.
+</ParamField>
+
+<ParamField body="datamover" type="string">
+  The data mover to use. Empty string or `"velero"` uses the built-in data mover. Set to a custom plugin name to use an external data mover.
+</ParamField>
+
+<ParamField body="csiSnapshotTimeout" type="metav1.Duration">
+  How long to wait for a CSI VolumeSnapshot to reach `ReadyToUse` status before timing out. Defaults to `10m`.
+</ParamField>
+
+<ParamField body="itemOperationTimeout" type="metav1.Duration">
+  How long to wait for asynchronous `BackupItemAction` operations to complete. Defaults to `4h`.
+</ParamField>
+
+<ParamField body="orderedResources" type="map[string]string">
+  Specifies the backup order for resources of specific kinds. The map key is the plural resource name (e.g., `pods`). The value is a comma-separated list of object names in `namespace/name` format. For cluster-scoped resources, use just `name`.
+
+  ```yaml
+  orderedResources:
+    pods: production/api-0,production/api-1
+    persistentvolumes: pvc-abc123
+  ```
+</ParamField>
+
+<ParamField body="resourcePolicy" type="*corev1.TypedLocalObjectReference">
+  A reference to a ConfigMap containing resource policies that govern which resources are backed up.
+</ParamField>
+
+<ParamField body="metadata" type="Metadata">
+  Labels to apply to the backup object itself. When set, these labels replace the schedule's labels on backup objects created by a Schedule.
+
+  <Expandable title="Metadata fields">
+    <ParamField body="labels" type="map[string]string">
+      Key-value label pairs to apply to backup objects.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="hooks" type="BackupHooks">
+  Pre- and post-backup hooks to execute against pods.
+
+  <Expandable title="BackupHooks fields">
+    <ParamField body="resources" type="[]BackupResourceHookSpec">
+      An array of hook specifications. Each spec defines selectors and the pre/post hook commands to run.
+
+      <Expandable title="BackupResourceHookSpec fields">
+        <ParamField body="name" type="string" required>
+          Name of this hook, used in backup logs.
+        </ParamField>
+        <ParamField body="includedNamespaces" type="[]string">
+          Namespaces this hook applies to.
+        </ParamField>
+        <ParamField body="excludedNamespaces" type="[]string">
+          Namespaces this hook does not apply to.
+        </ParamField>
+        <ParamField body="includedResources" type="[]string">
+          Resources this hook applies to. Only `pods` is supported.
+        </ParamField>
+        <ParamField body="excludedResources" type="[]string">
+          Resources this hook does not apply to.
+        </ParamField>
+        <ParamField body="labelSelector" type="*metav1.LabelSelector">
+          Filters resources to those matching this selector.
+        </ParamField>
+        <ParamField body="pre" type="[]BackupResourceHook">
+          Hooks to run before backing up an item. Only `exec` hooks are supported.
+        </ParamField>
+        <ParamField body="post" type="[]BackupResourceHook">
+          Hooks to run after backing up an item and all additional items. Only `exec` hooks are supported.
+        </ParamField>
+      </Expandable>
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+<ParamField body="uploaderConfig" type="*UploaderConfigForBackup">
+  Configuration for the file-system backup uploader.
+
+  <Expandable title="UploaderConfigForBackup fields">
+    <ParamField body="parallelFilesUpload" type="int">
+      Number of files to upload in parallel when using the file-system uploader.
+    </ParamField>
+  </Expandable>
+</ParamField>
+
+### Exec Hook Fields
+
+```yaml
+exec:
+  container: my-container   # optional; defaults to first container
+  command: ["/bin/sh", "-c", "pg_dump > /tmp/dump.sql"]
+  onError: Fail             # Fail | Continue (default: Fail)
+  timeout: 30s              # optional; default 30s
+```
+
+<ParamField body="container" type="string">
+  Container to run the command in. Defaults to the first container in the pod.
+</ParamField>
+
+<ParamField body="command" type="[]string" required>
+  The command and arguments to execute.
+</ParamField>
+
+<ParamField body="onError" type="HookErrorMode">
+  How to handle an error. `Fail` stops hook execution and marks the backup as `PartiallyFailed`. `Continue` logs the error and proceeds.
+</ParamField>
+
+<ParamField body="timeout" type="metav1.Duration">
+  Maximum time to wait for the hook to complete. Defaults to `30s`.
+</ParamField>
+
+## Status Fields
+
+Velero populates these fields; they should not be set manually.
+
+<ResponseField name="phase" type="BackupPhase">
+  The current lifecycle phase of the backup.
+
+  | Value | Description |
+  |---|---|
+  | `New` | Created but not yet processed |
+  | `Queued` | Added to the processing queue |
+  | `ReadyToStart` | Pulled from queue and starting |
+  | `FailedValidation` | Failed controller validation; will not run |
+  | `InProgress` | Currently executing |
+  | `WaitingForPluginOperations` | Kubernetes resources backed up; async plugin operations still running |
+  | `WaitingForPluginOperationsPartiallyFailed` | Same as above but with partial failures |
+  | `Finalizing` | Async operations complete; finalizing resource updates |
+  | `FinalizingPartiallyFailed` | Same as above but with partial failures |
+  | `Completed` | Finished successfully with no errors |
+  | `PartiallyFailed` | Completed but with 1+ errors on individual items |
+  | `Failed` | Encountered an error that prevented completion |
+  | `Deleting` | Backup and all associated data are being deleted |
+</ResponseField>
+
+<ResponseField name="startTimestamp" type="*metav1.Time">
+  When Velero started processing the backup.
+</ResponseField>
+
+<ResponseField name="completionTimestamp" type="*metav1.Time">
+  When the backup finished processing (recorded even for failed backups).
+</ResponseField>
+
+<ResponseField name="expiration" type="*metav1.Time">
+  When the backup is eligible for garbage collection, calculated from creation time plus `spec.ttl`.
+</ResponseField>
+
+<ResponseField name="formatVersion" type="string">
+  The backup format version (major.minor.patch).
+</ResponseField>
+
+<ResponseField name="warnings" type="int">
+  Count of warning messages generated during backup. Full warnings are in the backup log in object storage.
+</ResponseField>
+
+<ResponseField name="errors" type="int">
+  Count of error messages generated during backup. Full errors are in the backup log in object storage.
+</ResponseField>
+
+<ResponseField name="failureReason" type="string">
+  An error message if the entire backup failed.
+</ResponseField>
+
+<ResponseField name="validationErrors" type="[]string">
+  Validation errors encountered before backup execution began.
+</ResponseField>
+
+<ResponseField name="volumeSnapshotsAttempted" type="int">
+  Total number of volume snapshots attempted.
+</ResponseField>
+
+<ResponseField name="volumeSnapshotsCompleted" type="int">
+  Total number of volume snapshots successfully completed.
+</ResponseField>
+
+<ResponseField name="csiVolumeSnapshotsAttempted" type="int">
+  Total number of CSI VolumeSnapshots attempted.
+</ResponseField>
+
+<ResponseField name="csiVolumeSnapshotsCompleted" type="int">
+  Total number of CSI VolumeSnapshots successfully completed.
+</ResponseField>
+
+<ResponseField name="backupItemOperationsAttempted" type="int">
+  Total number of async BackupItemAction operations attempted.
+</ResponseField>
+
+<ResponseField name="backupItemOperationsCompleted" type="int">
+  Total number of async BackupItemAction operations successfully completed.
+</ResponseField>
+
+<ResponseField name="backupItemOperationsFailed" type="int">
+  Total number of async BackupItemAction operations that ended with an error.
+</ResponseField>
+
+<ResponseField name="progress" type="*BackupProgress">
+  Best-effort progress information updated during backup execution.
+
+  <Expandable title="BackupProgress fields">
+    <ResponseField name="totalItems" type="int">
+      Total number of items to be backed up (may change during execution).
+    </ResponseField>
+    <ResponseField name="itemsBackedUp" type="int">
+      Number of items successfully written to the backup tarball so far.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="hookStatus" type="*HookStatus">
+  Aggregate hook execution status.
+
+  <Expandable title="HookStatus fields">
+    <ResponseField name="hooksAttempted" type="int">
+      Total number of hooks attempted (both successful and failed).
+    </ResponseField>
+    <ResponseField name="hooksFailed" type="int">
+      Total number of hooks that ended with an error.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<ResponseField name="queuePosition" type="int">
+  Position in the backup queue. Only set when `phase` is `Queued`.
+</ResponseField>

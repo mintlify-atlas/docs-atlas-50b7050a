@@ -1,0 +1,215 @@
+---
+title: "Backup Reference"
+description: "Complete reference for creating and managing Velero backups, including CLI flags, TTL, ordered resources, parallel uploads, and backup lifecycle."
+---
+
+## Creating a Backup
+
+Use `velero backup create` to capture the state of your Kubernetes cluster at a point in time.
+
+```bash
+velero backup create <BACKUP_NAME> [flags]
+```
+
+### Common examples
+
+<CodeGroup>
+
+```bash Full cluster backup
+# Back up all resources in the cluster
+velero backup create full-cluster-backup
+```
+
+```bash Namespace backup
+# Back up only the nginx namespace
+velero backup create nginx-backup --include-namespaces nginx
+```
+
+```bash Exclude namespaces
+# Back up everything except velero and default namespaces
+velero backup create backup2 --exclude-namespaces velero,default
+```
+
+```bash No volume snapshots
+# View the YAML for a backup that doesn't snapshot volumes
+velero backup create backup3 --snapshot-volumes=false -o yaml
+```
+
+```bash Wait for completion
+# Wait for the backup to finish before returning
+velero backup create backup4 --wait
+```
+
+</CodeGroup>
+
+### Key flags
+
+| Flag | Description |
+|------|-------------|
+| `--ttl` | How long before the backup can be garbage collected (e.g. `720h0m0s`) |
+| `--include-namespaces` | Namespaces to include (use `*` for all). Default: `*` |
+| `--exclude-namespaces` | Namespaces to exclude from the backup |
+| `--include-resources` | Resource types to include, formatted as `resource.group` |
+| `--exclude-resources` | Resource types to exclude, formatted as `resource.group` |
+| `--include-cluster-resources` | Include cluster-scoped resources (`true`/`false`) |
+| `--selector` | Only back up resources matching this label selector |
+| `--or-selector` | Back up resources matching any label selector in the list |
+| `--snapshot-volumes` | Take snapshots of PersistentVolumes (default: `true`) |
+| `--snapshot-move-data` | Move snapshot data using the data mover |
+| `--storage-location` | Name of the BackupStorageLocation to use |
+| `--volume-snapshot-locations` | Volume snapshot location names (one per provider) |
+| `--ordered-resources` | Mapping of Kinds to an ordered list of specific resources |
+| `--parallel-files-upload` | Number of files to upload simultaneously (Kopia uploader only) |
+| `--csi-snapshot-timeout` | Timeout for CSI VolumeSnapshot creation |
+| `--item-operation-timeout` | Timeout for async BackupItemAction operations |
+| `--default-volumes-to-fs-backup` | Use pod volume file system backup for all volumes |
+| `--resource-policies-configmap` | Reference to a resource policies ConfigMap |
+| `--data-mover` | Data mover to use (default: `velero`) |
+| `--from-schedule` | Create a backup from an existing schedule template |
+| `--labels` | Labels to apply to the backup object |
+| `--annotations` | Annotations to apply to the backup object |
+| `--wait`, `-w` | Wait for the backup to complete before returning |
+
+---
+
+## Excluding Specific Items from Backup
+
+Individual resources can be excluded from a backup even if they match the resource, namespace, or label selectors defined in the backup spec. Apply the following label to exclude a resource:
+
+```bash
+kubectl label -n <ITEM_NAMESPACE> <RESOURCE>/<NAME> velero.io/exclude-from-backup=true
+```
+
+<Note>
+Resources with `velero.io/exclude-from-backup=true` are excluded even if a matching `--selector` would otherwise include them.
+</Note>
+
+---
+
+## Parallel Files Upload
+
+When using the Kopia uploader (with fs-backup or CSI snapshot data movement), you can configure the number of files uploaded simultaneously to accelerate backup performance:
+
+```bash
+velero backup create <BACKUP_NAME> \
+  --include-namespaces <NAMESPACE> \
+  --parallel-files-upload <NUM> \
+  --wait
+```
+
+This option maps to `spec.uploaderConfig.parallelFilesUpload` in the Backup CRD.
+
+---
+
+## Specifying Backup Order for Resources
+
+To back up resources of a specific Kind in a defined order, use `--ordered-resources`. The value is a mapping of plural Kind names to an ordered, comma-separated list of `namespace/name` pairs (or just `name` for cluster-scoped resources). Pairs are separated by semicolons.
+
+```bash
+# Back up pods and PersistentVolumes in a specific order
+velero backup create backupName \
+  --include-cluster-resources=true \
+  --ordered-resources 'pods=ns1/pod1,ns1/pod2;persistentvolumes=pv4,pv8' \
+  --include-namespaces=ns1
+
+# Back up StatefulSets in a specific order
+velero backup create backupName \
+  --ordered-resources 'statefulsets=ns1/sts1,ns1/sts0' \
+  --include-namespaces=ns1
+```
+
+<Info>
+Key-value pairs in the mapping are separated by `;`. Resource names are in `namespace/resourcename` format for namespaced resources. For cluster-scoped resources, use only the resource name.
+</Info>
+
+---
+
+## Backup TTL and Expiration
+
+The `--ttl` flag sets how long a backup is retained before it becomes eligible for garbage collection.
+
+```bash
+# Create a backup with a 30-day TTL
+velero backup create my-backup --ttl 720h0m0s
+
+# Create a weekly schedule with a 90-day TTL
+velero schedule create weekly-backup \
+  --schedule="@every 168h" \
+  --ttl 2160h0m0s
+```
+
+The `Expiration` field is set in `BackupStatus` and is calculated as `creationTimestamp + ttl`. When a backup expires, Velero's garbage collection controller deletes both the backup custom resource and all associated data in object storage.
+
+---
+
+## Backup Output Format
+
+Velero stores backups as a tarball (`.tar.gz`) in object storage. The archive contains:
+
+- **`velero-backup.json`** — The serialized `Backup` CRD object including spec and status
+- **`<resource-type>/<namespace>/<name>.json`** — One JSON file per Kubernetes object included in the backup
+- **`metadata/`** — Backup metadata used by Velero for restore and garbage collection
+- **`logs/`** — Backup execution logs
+
+The format version is stored in `BackupStatus.FormatVersion`.
+
+---
+
+## Kubernetes API Pagination
+
+Velero uses paginated LIST API calls for each resource type when collecting items for a backup. The page size is controlled by the `--client-page-size` flag on the Velero server.
+
+- Increasing `--client-page-size` can improve backup performance on large clusters. Monitor the effect using the `apiserver_request_duration_seconds_*` metrics from the Kubernetes API server.
+- Setting `--client-page-size=0` disables pagination entirely — all items are fetched in a single LIST call.
+
+---
+
+## Deleting Backups
+
+<Warning>
+These two commands behave differently. Ensure you use the right one.
+</Warning>
+
+```bash
+# Deletes only the Backup custom resource — does NOT remove data from object/block storage
+kubectl delete backup <backupName> -n <veleroNamespace>
+
+# Deletes the Backup CR and all associated data in object/block storage
+velero backup delete <backupName>
+```
+
+---
+
+## Backup Phases
+
+A backup transitions through the following phases during its lifecycle:
+
+| Phase | Description |
+|-------|-------------|
+| `New` | Backup has been created but not yet processed |
+| `Queued` | Backup is waiting in the processing queue |
+| `ReadyToStart` | Backup has been pulled from the queue and is ready to run |
+| `FailedValidation` | Backup failed controller validation and will not run |
+| `InProgress` | Backup is currently executing |
+| `WaitingForPluginOperations` | Kubernetes resources and snapshots are backed up; async plugin operations are ongoing |
+| `Finalizing` | Async operations complete; backup is awaiting final metadata update |
+| `Completed` | Backup finished successfully with no errors |
+| `PartiallyFailed` | Backup completed but encountered errors on individual items |
+| `Failed` | Backup encountered an error that prevented completion |
+| `Deleting` | Backup and its associated data are being deleted |
+
+---
+
+## Storage Immutability Limitations
+
+Velero backups may not work correctly when the target object storage has immutability configured. Velero needs to modify backup metadata in object storage during the finalization phase, which is blocked by immutability policies.
+
+<Accordion title="Provider-specific notes">
+
+**AWS S3**: Object Lock only applies to versioned buckets; Velero can still update object data as new versions. However, old versions of objects are not deleted when a backup is deleted.
+
+**Azure Blob Storage**: Versioned-level immutability works with Velero, but container-level immutability does not.
+
+**GCP Cloud Storage**: Only bucket-level immutability is supported, which is incompatible with Velero.
+
+</Accordion>

@@ -1,0 +1,252 @@
+---
+title: "CSI Snapshot Support"
+description: "Use Kubernetes CSI snapshot APIs with Velero to back up and restore CSI-backed volumes without provider-specific plugins."
+---
+
+Velero integrates with the [Kubernetes CSI snapshot APIs](https://kubernetes.io/docs/concepts/storage/volume-snapshots/) to back up and restore CSI-backed persistent volumes. This enables Velero to support any storage provider that has a CSI driver, without requiring a Velero-specific volume snapshotter plugin.
+
+<Note>
+From Velero 1.14, the CSI plugin (`velero-plugin-for-csi`) has been merged into the main Velero repository. You no longer need to install a separate CSI plugin.
+</Note>
+
+## What CSI Snapshot Support Enables
+
+- Snapshot any CSI-backed PVC using the standard Kubernetes VolumeSnapshot API
+- Restore snapshots across clusters (as long as the CSI driver name matches)
+- Move snapshot data to object storage for long-term or cross-cloud storage (see [CSI Snapshot Data Movement](#csi-snapshot-data-movement))
+- Manage snapshot lifecycle automatically — creation, retention, and deletion are all handled by Velero
+
+## Prerequisites
+
+<Steps>
+  <Step title="Kubernetes version">
+    Your cluster must be running Kubernetes 1.20 or later. CSI VolumeSnapshot moved to GA (v1 API) in Kubernetes 1.20.
+  </Step>
+  <Step title="CSI driver with v1 snapshot support">
+    Your cluster must have a CSI driver installed that supports volume snapshots at the v1 API level. Verify by checking for a `VolumeSnapshotClass` that uses your driver:
+
+    ```bash
+    kubectl get volumesnapshotclass
+    ```
+  </Step>
+  <Step title="Snapshot CRDs and controller">
+    The external-snapshotter CRDs (`VolumeSnapshot`, `VolumeSnapshotContent`, `VolumeSnapshotClass`) and the snapshot controller must be installed in the cluster.
+  </Step>
+</Steps>
+
+<Warning>
+Not all cloud providers' CSI drivers guarantee snapshot durability. The VolumeSnapshot and VolumeSnapshotContent objects may reside in the same storage system as the original PV and may be vulnerable to data loss. Consult your cloud provider's documentation for snapshot durability guarantees.
+</Warning>
+
+## Enabling CSI Support
+
+Enable CSI snapshot support by passing the `EnableCSI` feature flag when installing Velero:
+
+```bash
+velero install \
+  --features=EnableCSI \
+  --plugins=<object-storage-plugin> \
+  ...
+```
+
+To include CSI object status in `velero backup describe` output, also enable the feature on the client:
+
+```bash
+velero client config set features=EnableCSI
+```
+
+## VolumeSnapshotClass Selection
+
+When Velero backs up a CSI-backed PVC, it must select a `VolumeSnapshotClass` to use for creating the snapshot. Velero uses the following selection logic, in order of precedence:
+
+### 1. Per-PVC Annotation (Highest Priority)
+
+Annotate a PVC to specify which `VolumeSnapshotClass` to use for that specific volume. This overrides all other selection methods:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: test-pvc
+  annotations:
+    velero.io/csi-volumesnapshot-class: "test-snapclass"
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: disk.csi.cloud.com
+```
+
+### 2. Per-Backup Annotation
+
+Annotate a `Backup` resource to specify the `VolumeSnapshotClass` for all PVCs backed by a particular CSI driver:
+
+```yaml
+apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: test-backup
+  annotations:
+    velero.io/csi-volumesnapshot-class_disk.csi.cloud.com: "test-snapclass"
+spec:
+  includedNamespaces:
+    - default
+```
+
+The annotation key format is: `velero.io/csi-volumesnapshot-class_<driver-name>`
+
+<Note>
+Ensure all annotation keys are lowercase.
+</Note>
+
+### 3. Label-Based Default
+
+Create a `VolumeSnapshotClass` for a specific driver and apply the `velero.io/csi-volumesnapshot-class: "true"` label. Velero will select it automatically for that driver:
+
+```yaml
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: test-snapclass-by-label
+  labels:
+    velero.io/csi-volumesnapshot-class: "true"
+driver: disk.csi.cloud.com
+deletionPolicy: Retain
+```
+
+<Warning>
+Only one `VolumeSnapshotClass` per driver should have the `velero.io/csi-volumesnapshot-class: "true"` label. Multiple labeled classes for the same driver will cause undefined behavior.
+</Warning>
+
+### 4. Annotation-Based Default (Fallback)
+
+If no label-based class is found, Velero falls back to the class marked as the cluster default via the Kubernetes annotation:
+
+```yaml
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: test-snapclass-by-annotation
+  annotations:
+    snapshot.storage.kubernetes.io/is-default-class: "true"
+driver: disk.csi.cloud.com
+deletionPolicy: Delete
+```
+
+A default class can be specified per CSI driver if multiple drivers are present in the cluster.
+
+## How CSI Snapshots Work
+
+<Steps>
+  <Step title="BackupItemAction intercepts PVCs">
+    When a backup runs, Velero's CSI `BackupItemAction` plugin processes each `PersistentVolumeClaim` backed by a CSI driver.
+  </Step>
+  <Step title="VolumeSnapshot is created">
+    The plugin selects the appropriate `VolumeSnapshotClass` and creates a `VolumeSnapshot` object in the same namespace as the PVC.
+  </Step>
+  <Step title="External snapshotter creates VolumeSnapshotContent">
+    The CSI external-snapshotter controller creates a `VolumeSnapshotContent` cluster-scoped resource pointing to the actual disk snapshot in the storage system. The CSI driver calls the storage API to generate the snapshot.
+  </Step>
+  <Step title="Snapshot becomes ready">
+    Once the storage system marks the snapshot as usable, `VolumeSnapshotContent.status.snapshotHandle` is populated and `status.readyToUse` is set to `true`.
+  </Step>
+  <Step title="Velero includes objects in backup">
+    Velero includes the `VolumeSnapshot` and `VolumeSnapshotContent` objects in the backup tarball and also uploads them as JSON to object storage. Note that only the Kubernetes objects are uploaded — not the underlying snapshot data.
+  </Step>
+  <Step title="VolumeSnapshot is removed from cluster">
+    After the backup is uploaded to object storage, Velero removes the `VolumeSnapshot` objects from the cluster. This allows the namespace to be deleted without removing the actual snapshot in storage (when `DeletionPolicy` is `Delete`).
+  </Step>
+</Steps>
+
+## Snapshot Lifecycle and Deletion Policy
+
+The `DeletionPolicy` on the `VolumeSnapshotContent` mirrors the policy set on the `VolumeSnapshotClass` used to create the snapshot.
+
+<CardGroup cols={2}>
+  <Card title="DeletionPolicy: Delete">
+    When the Velero backup expires, `VolumeSnapshot` objects are deleted and the `VolumeSnapshotContent` objects are updated to `Delete` policy, freeing space on the storage system.
+  </Card>
+  <Card title="DeletionPolicy: Retain">
+    Setting `Retain` on the `VolumeSnapshotClass` preserves the volume snapshot in the storage system for the full lifetime of the Velero backup. Useful as a safeguard against namespace deletion accidents.
+  </Card>
+</CardGroup>
+
+Regardless of the `VolumeSnapshotClass`'s policy, when a Velero backup is deleted, the `VolumeSnapshotContent` is patched to `Delete` before the `VolumeSnapshot` is removed, ensuring cascade deletion down to the storage provider.
+
+Dangling `VolumeSnapshotContent` objects (unbound from a `VolumeSnapshot`) created during a backup are tracked by labels and deleted when the backup is deleted.
+
+## CSI Snapshot Data Movement
+
+CSI snapshots can optionally be followed by a **data movement** step that transfers the snapshot data to a Velero backup storage location. This is useful when:
+
+- Your on-premises storage does not support durable snapshots
+- You need to move data across cloud providers (multi-cloud strategy)
+- You want data backed up in Velero's object storage for long-term preservation
+
+To enable data movement alongside CSI snapshots:
+
+```bash
+velero backup create NAME --snapshot-move-data OPTIONS...
+```
+
+When data movement is enabled:
+
+1. A CSI snapshot is taken as normal
+2. A `DataUpload` custom resource is created for each snapshot
+3. The Velero built-in data mover (using Kopia uploader) reads the snapshot data and writes it to the backup storage location
+4. After data upload completes, the CSI snapshot is removed by Velero
+5. The volume data is now durably stored in object storage
+
+### Monitoring Data Uploads
+
+```bash
+# Watch DataUpload progress
+kubectl -n velero get datauploads -l velero.io/backup-name=YOUR_BACKUP_NAME -w
+
+# Include incremental bytes in output
+kubectl -n velero get datauploads -o wide -l velero.io/backup-name=YOUR_BACKUP_NAME -w
+```
+
+`BYTES DONE` shows data processed so far; `TOTAL BYTES` is the estimated total. `INCREMENTAL BYTES` (shown with `-o wide`) reflects the amount of new or changed data since the last backup. Actual uploaded bytes may be smaller due to Kopia deduplication and compression.
+
+### Restoring Data Movement Backups
+
+No special flags are needed at restore time. Velero automatically detects that data movement was used:
+
+```bash
+velero restore create --from-backup BACKUP_NAME OPTIONS...
+```
+
+One or more `DataDownload` CRs are created during restore. Monitor progress:
+
+```bash
+kubectl -n velero get datadownloads -l velero.io/restore-name=YOUR_RESTORE_NAME -w
+```
+
+### Node Agent Requirement
+
+Data movement requires the Velero Node Agent daemonset. Install it with:
+
+```bash
+velero install --use-node-agent --features=EnableCSI ...
+```
+
+If you only need data movement (not file system backup), you can omit the host path mount:
+
+```bash
+velero install --use-node-agent --node-agent-disable-host-path --features=EnableCSI ...
+```
+
+## Cross-Cluster Restore
+
+When restoring CSI VolumeSnapshots across clusters, the CSI driver name in the destination cluster must match the source cluster. From Velero 1.16, the `VolumeSnapshotClass` used during backup is also synced to the new cluster to ensure proper backup expiration management.
+
+For cross-provider scenarios with data movement, ensure the target cluster has a working storage class with the same name as in the source cluster. If the storage class name differs, use the [changing PV/PVC storage class](/restores/restore-reference#changing-pvpvc-storage-classes) method during restore.
+
+## Limitations
+
+- Block volume mode is supported for CSI data movement, but only on non-Windows platforms.
+- Velero uses a static, common encryption key for all backup repositories. Anyone with access to the backup storage can decrypt backup data. Limit access to backup storage accordingly.
+- Large files (such as database files) take a long time to deduplicate even when the actual changed data is small. This affects backup performance for data movement operations.

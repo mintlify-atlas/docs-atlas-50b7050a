@@ -1,0 +1,209 @@
+---
+title: "Schedule API"
+description: "Complete API reference for the Velero Schedule custom resource, including cron expression format, spec fields, and status fields."
+---
+
+The `Schedule` custom resource represents a recurring backup request. Velero's schedule controller watches for `Schedule` resources and triggers a new `Backup` resource each time the cron expression fires.
+
+- **API Group:** `velero.io/v1`
+- **Kind:** `Schedule`
+- **Scope:** Namespaced (must be in the Velero server namespace)
+- **Short name:** none (use `kubectl get schedules.velero.io`)
+
+## Minimal Example
+
+```yaml
+apiVersion: velero.io/v1
+kind: Schedule
+metadata:
+  name: daily-backup
+  namespace: velero
+spec:
+  schedule: "0 2 * * *"
+  template:
+    storageLocation: default
+    ttl: 720h0m0s
+```
+
+## Full Example
+
+```yaml
+apiVersion: velero.io/v1
+kind: Schedule
+metadata:
+  name: production-daily
+  namespace: velero
+spec:
+  schedule: "0 2 * * *"
+  paused: false
+  skipImmediately: false
+  useOwnerReferencesInBackup: false
+  template:
+    storageLocation: aws-primary
+    volumeSnapshotLocations:
+      - aws-primary
+    ttl: 720h0m0s
+    includedNamespaces:
+      - production
+    excludedNamespaces:
+      - kube-system
+    includedResources:
+      - "*"
+    excludedResources:
+      - storageclasses.storage.k8s.io
+    snapshotVolumes: true
+    defaultVolumesToFsBackup: false
+    includeClusterResources: true
+    csiSnapshotTimeout: 10m
+    itemOperationTimeout: 4h
+    metadata:
+      labels:
+        schedule: production-daily
+        environment: production
+    hooks:
+      resources:
+        - name: pre-backup
+          includedResources:
+            - pods
+          labelSelector:
+            matchLabels:
+              app: database
+          pre:
+            - exec:
+                command: ["/bin/bash", "-c", "pg_dump -Fc > /backup/db.dump"]
+                onError: Fail
+                timeout: 60s
+```
+
+## Spec Fields
+
+<ParamField body="schedule" type="string" required>
+  A standard cron expression defining when to run the backup. Velero evaluates the expression in UTC.
+
+  ```
+  ┌─────────── minute (0–59)
+  │ ┌───────── hour (0–23)
+  │ │ ┌─────── day of month (1–31)
+  │ │ │ ┌───── month (1–12 or JAN–DEC)
+  │ │ │ │ ┌─── day of week (0–6 or SUN–SAT; 0 and 7 both mean Sunday)
+  │ │ │ │ │
+  * * * * *
+  ```
+
+  **Common examples:**
+
+  | Expression | Meaning |
+  |---|---|
+  | `0 2 * * *` | Daily at 02:00 UTC |
+  | `0 */6 * * *` | Every 6 hours |
+  | `0 2 * * 0` | Weekly on Sunday at 02:00 UTC |
+  | `0 2 1 * *` | Monthly on the 1st at 02:00 UTC |
+  | `*/15 * * * *` | Every 15 minutes |
+
+  <Note>
+  Velero uses the standard five-field cron format. Seconds are not supported. All times are UTC.
+  </Note>
+</ParamField>
+
+<ParamField body="template" type="BackupSpec" required>
+  The `BackupSpec` to use for each backup triggered by this schedule. All fields from the [Backup API](/api/backup) spec are supported here. Backups created by the schedule are named using the format `<schedule-name>-<timestamp>` (e.g., `production-daily-20260101020000`).
+</ParamField>
+
+<ParamField body="paused" type="bool">
+  When `true`, the schedule is paused and no new backups will be created. Existing backups created by the schedule are not affected. Set back to `false` to resume. Defaults to `false`.
+</ParamField>
+
+<ParamField body="skipImmediately" type="*bool">
+  Controls whether to skip an immediate backup when the schedule is created or unpaused.
+
+  When `true`, the controller will:
+  1. Skip the immediate backup that would otherwise fire right away
+  2. Record the current time in `status.lastSkipped`
+  3. Automatically reset `skipImmediately` back to `false` (one-time use)
+  4. Schedule the next backup based on the cron expression, using `lastSkipped` as the reference time
+
+  When `false` (default), if a backup is due immediately upon creation or unpausing, it runs right away.
+
+  If left unset (`null`), the server's default behavior applies (`false`).
+
+  <Info>
+  The "consume and reset" pattern means you only need to set this once — the controller clears it automatically after skipping one backup.
+  </Info>
+</ParamField>
+
+<ParamField body="useOwnerReferencesInBackup" type="*bool">
+  Whether to set the schedule as an owner reference on backups it creates. When `true`, deleting the `Schedule` resource will also delete all backups created by it (via Kubernetes garbage collection).
+
+  <Warning>
+  Use with care. Setting `useOwnerReferencesInBackup: true` means deleting the schedule will cascade-delete all its associated backups and their data.
+  </Warning>
+</ParamField>
+
+## Backup Naming
+
+Backups created by a schedule follow this naming pattern:
+
+```
+<schedule-name>-<YYYYMMDDHHmmss>
+```
+
+For example, a schedule named `production-daily` that fires at 02:00 UTC on January 1, 2026 creates a backup named:
+
+```
+production-daily-20260101020000
+```
+
+## Status Fields
+
+<ResponseField name="phase" type="SchedulePhase">
+  The current lifecycle phase of the schedule.
+
+  | Value | Description |
+  |---|---|
+  | `New` | Created but not yet processed by the schedule controller |
+  | `Enabled` | Validated and actively triggering backups on schedule |
+  | `FailedValidation` | Failed controller validation; no backups will be triggered |
+</ResponseField>
+
+<ResponseField name="lastBackup" type="*metav1.Time">
+  Timestamp of the most recent backup successfully triggered by this schedule. Used by the controller as the reference point to calculate the next scheduled backup time.
+</ResponseField>
+
+<ResponseField name="lastSkipped" type="*metav1.Time">
+  Timestamp of the most recent backup that was skipped due to `skipImmediately` being `true`. The controller uses `lastSkipped` (if more recent than `lastBackup`) to calculate the next scheduled time after a skip.
+</ResponseField>
+
+<ResponseField name="validationErrors" type="[]string">
+  Validation errors encountered when the schedule controller first processed the resource. When populated, the schedule will be in `FailedValidation` phase.
+</ResponseField>
+
+## Querying Schedules and Their Backups
+
+List all schedules:
+
+```bash
+kubectl get schedules.velero.io -n velero
+```
+
+List all backups created by a specific schedule:
+
+```bash
+kubectl get backups.velero.io -n velero \
+  -l velero.io/schedule-name=production-daily
+```
+
+Pause a schedule without deleting it:
+
+```bash
+kubectl patch schedule production-daily -n velero \
+  --type merge \
+  -p '{"spec":{"paused":true}}'
+```
+
+Resume a paused schedule:
+
+```bash
+kubectl patch schedule production-daily -n velero \
+  --type merge \
+  -p '{"spec":{"paused":false}}'
+```

@@ -1,0 +1,412 @@
+---
+title: "Restore reference"
+description: "Complete reference for the velero restore command, restore workflow, PV/PVC handling, resource ordering, and status conditions."
+---
+
+The `velero restore` command applies resources from a Velero backup to a target Kubernetes cluster. This page covers the full restore workflow, all CLI flags, persistent volume behavior, and status phases.
+
+## velero restore create
+
+```bash
+velero restore create [RESTORE_NAME] [--from-backup BACKUP_NAME | --from-schedule SCHEDULE_NAME] [flags]
+```
+
+If you omit `RESTORE_NAME`, Velero generates one in the format `<source-name>-<timestamp>`.
+
+### Source flags
+
+| Flag | Description |
+|---|---|
+| `--from-backup` | Name of the backup to restore from. |
+| `--from-schedule` | Schedule name to restore from. Velero picks the most recent successful backup for that schedule. |
+| `--allow-partially-failed` | When using `--from-schedule`, also consider `PartiallyFailed` backups when searching for the most recent one. |
+
+### Filtering flags
+
+| Flag | Description |
+|---|---|
+| `--include-namespaces` | Namespaces to include. Accepts `*` for all (default). |
+| `--exclude-namespaces` | Namespaces to exclude from the restore. |
+| `--include-resources` | Resources to include, formatted as `resource.group` (e.g., `storageclasses.storage.k8s.io`). Use `*` for all. |
+| `--exclude-resources` | Resources to exclude, formatted as `resource.group`. |
+| `--include-cluster-resources` | Whether to include cluster-scoped resources. Defaults to `true`. |
+| `--selector` | Only restore resources matching this label selector. Cannot be combined with `--or-selector`. |
+| `--or-selector` | Restore resources matching at least one label selector. Selectors separated by ` or `. |
+
+### Namespace and volume flags
+
+| Flag | Description |
+|---|---|
+| `--namespace-mappings` | Map source namespaces to target namespaces in `src1:dst1,src2:dst2` format. |
+| `--restore-volumes` | Restore PVs from snapshots. Defaults to `true`. |
+| `--preserve-nodeports` | Preserve original NodePort and HealthCheckNodePort values from the backup. |
+
+### Resource policy flags
+
+| Flag | Description |
+|---|---|
+| `--existing-resource-policy` | How to handle resources that already exist. Valid values: `none` (default, skip) or `update` (patch to match backup). |
+| `--status-include-resources` | Resources whose `status` field should be restored, formatted as `resource.group`. |
+| `--status-exclude-resources` | Resources whose `status` field should not be restored. |
+| `--resource-modifier-configmap` | Name of a ConfigMap containing resource modifier rules to apply during this restore. |
+
+### Timeout and performance flags
+
+| Flag | Description |
+|---|---|
+| `--item-operation-timeout` | How long to wait for async `RestoreItemAction` plugin operations. Default is 4 hours. |
+| `--fs-backup-timeout` | How long to wait for File System Backup restores to complete. Default is 4 hours. |
+| `--write-sparse-files` | Write files sparsely when restoring via File System Backup or CSI snapshot data movement. |
+| `--parallel-files-download` | Number of parallel file download operations. `0` uses the number of CPUs on the node agent pod. |
+
+### Other flags
+
+| Flag | Description |
+|---|---|
+| `--labels` | Labels to apply to the Restore object. |
+| `--annotations` | Annotations to apply to the Restore object. |
+| `--wait`, `-w` | Wait for the restore to complete before returning. |
+
+### Examples
+
+```bash
+# Restore from a specific backup
+velero restore create restore-1 --from-backup backup-1
+
+# Restore with an auto-generated name
+velero restore create --from-backup backup-1
+
+# Restore from the latest successful backup for a schedule
+velero restore create --from-schedule daily-backup
+
+# Restore only PVCs and PVs
+velero restore create --from-backup backup-1 \
+  --include-resources persistentvolumeclaims,persistentvolumes
+
+# Restore and wait for completion
+velero restore create --from-backup backup-1 --wait
+```
+
+## Restore workflow
+
+The following steps describe what happens after you run `velero restore create`.
+
+<Steps>
+  <Step title="Create the Restore object">
+    The Velero CLI submits a `Restore` custom resource to the Kubernetes API server in the Velero namespace.
+  </Step>
+  <Step title="RestoreController validates the request">
+    The `RestoreController` picks up the new Restore object and performs validation. If validation fails, the restore moves to `FailedValidation` phase and stops.
+  </Step>
+  <Step title="Fetch backup metadata and artifacts">
+    The controller fetches the backup's storage location (BSL), downloads the tarball of backed-up cluster resources, and retrieves any volume snapshot metadata or File System Backup data.
+  </Step>
+  <Step title="Pre-process resources">
+    The controller extracts the tarball to `/tmp` and pre-processes each resource:
+    - Sorts resources according to the [restore order](#resource-restore-order).
+    - Discovers resources by their Kubernetes Group Version Resource (GVR). Resources that cannot be discovered are excluded.
+    - Applies any configured [resource filters](/backups/resource-filtering).
+    - Validates the target namespace when `--namespace-mappings` is set.
+  </Step>
+  <Step title="Restore eligible resources one at a time">
+    For each eligible resource, the controller:
+    - Creates the target namespace if it doesn't exist.
+    - Renames and remaps PV namespaces if applicable.
+    - Modifies PVC metadata as needed.
+    - Executes any configured `RestoreItemAction` plugins.
+    - Updates the resource namespace if `--namespace-mappings` is in use.
+    - Adds `velero.io/backup-name` and `velero.io/restore-name` labels to the resource.
+
+    If the resource already exists on the target cluster, the controller skips it by default (see [existing resource policy](#existing-resource-policy)).
+  </Step>
+  <Step title="Post-creation steps">
+    After creating each resource, the controller may:
+    - Execute [restore hooks](/restores/restore-hooks) for Pods and wait for them to complete.
+    - Wait for File System Backup restores to finish (timeout: 4 hours).
+    - Wait for CRD availability after creation (timeout: 1 minute).
+
+    Failures in this phase are logged as errors but do not stop the overall restore.
+  </Step>
+</Steps>
+
+## Resource restore order
+
+By default, Velero restores resource types in the following order:
+
+1. CustomResourceDefinitions
+2. Namespaces
+3. StorageClasses
+4. VolumeSnapshotClass
+5. VolumeSnapshotContents
+6. VolumeSnapshots
+7. PersistentVolumes
+8. PersistentVolumeClaims
+9. Secrets
+10. ConfigMaps
+11. ServiceAccounts
+12. LimitRanges
+13. Pods
+14. ReplicaSets
+15. Clusters
+16. ClusterResourceSets
+
+Resource types not listed are restored after those listed, in alphabetical order.
+
+You can customize this order server-wide by setting `--restore-resource-priorities` on the Velero server. You don't need to list every resource type — unlisted types are appended alphabetically after the ones you specify.
+
+```bash
+velero server \
+  --restore-resource-priorities=customresourcedefinitions,namespaces,storageclasses,\
+volumesnapshotclass.snapshot.storage.k8s.io,volumesnapshotcontents.snapshot.storage.k8s.io,\
+volumesnapshots.snapshot.storage.k8s.io,persistentvolumes,persistentvolumeclaims,secrets,\
+configmaps,serviceaccounts,limitranges,pods,replicasets.apps,clusters.cluster.x-k8s.io,\
+clusterresourcesets.addons.cluster.x-k8s.io
+```
+
+## Persistent volume and PVC handling
+
+Velero uses one of three approaches when restoring a PV, depending on how it was originally backed up.
+
+<AccordionGroup>
+  <Accordion title="Snapshot PV restore">
+    When a PV was backed up using a durable volume snapshot, Velero calls the VolumeSnapshot plugin to create a new volume from the snapshot. The plugin returns a `volumeID` from the storage provider, which Velero writes into the restored PV object to bind it to the recovered volume.
+  </Accordion>
+  <Accordion title="File System Backup PV restore">
+    When a PV was backed up using File System Backup, Velero creates the PVC object and lets Kubernetes dynamically provision a new PV through the standard [dynamic provisioning](https://kubernetes.io/docs/concepts/storage/dynamic-provisioning/) flow. Velero does not directly create the PV object in this case.
+  </Accordion>
+  <Accordion title="CSI snapshot PV restore">
+    When a PV was backed up by the CSI plugin, Velero restores by creating a PVC with a `dataSource` referencing the `VolumeSnapshot` object. The CSI driver creates the new PV from the snapshot. The snapshot name is stored in the `velero.io/volume-snapshot-name` annotation on the PVC.
+  </Accordion>
+</AccordionGroup>
+
+### Persistent volume rename
+
+Velero renames a PV before restoring only when both of the following are true:
+
+1. The PV already exists on the target cluster.
+2. The PV's claim namespace has been remapped via `--namespace-mappings`.
+
+When both conditions are met, Velero creates the PV with a new name using the prefix `velero-clone-` followed by a random UUID. The original name is preserved in the `velero.io/original-pv-name` annotation on the restored PV.
+
+<Warning>
+If you restore a PV's referenced PVC back into its original namespace without remapping, Velero will not rename the PV. If that PV already exists, the restore will fail with an `Already Exists` error from the Kubernetes API server.
+</Warning>
+
+### PVC restore behavior
+
+When restoring a PVC, Velero makes the following adjustments:
+
+- **Dynamically bound PVCs**: Velero removes the `volumeName`, `pv.kubernetes.io/bind-completed`, and `pv.kubernetes.io/bound-by-controller` fields. This lets Kubernetes re-run its normal dynamic binding process.
+- **Velero-bound PVCs**: If the target PV was renamed during restore, Velero updates the `volumeName` field on the PVC to match the new PV name.
+- **selected-node annotation**: Velero removes the `volume.kubernetes.io/selected-node` annotation so that the restored PVC is provisioned according to `WaitForFirstConsumer` rules and storage topologies.
+
+### Changing storage classes during restore
+
+To map an old storage class to a new one during restore, create a ConfigMap in the Velero namespace with the following labels:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: change-storage-class-config
+  namespace: velero
+  labels:
+    velero.io/plugin-config: ""
+    velero.io/change-storage-class: RestoreItemAction
+data:
+  # old-storage-class: new-storage-class
+  standard: premium
+```
+
+### Changing image repositories during restore
+
+To rewrite image names in pods, deployments, and other workloads during restore, create a ConfigMap with `velero.io/change-image-name` label:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: change-image-name-config
+  namespace: velero
+  labels:
+    velero.io/plugin-config: ""
+    velero.io/change-image-name: RestoreItemAction
+data:
+  # Format: "<old_image_substring>,<new_image_substring>"
+  # Replaces the first matching substring in the image name
+  registry-rewrite: "registry.old.example.com,registry.new.example.com"
+```
+
+Each entry is a key-value pair where the value has the format `<old>,<new>`. Velero applies all matching rewrites to each image name it encounters.
+
+## Existing resource policy
+
+By default, Velero is non-destructive. When it tries to create a resource that already exists on the target cluster, it skips that resource and moves on.
+
+**Exception — ServiceAccounts**: Velero merges backed-up ServiceAccount fields into the existing one. Secrets and ImagePullSecrets are appended, and non-existing labels and annotations are added without removing existing ones.
+
+You can change the policy for a restore with `--existing-resource-policy`:
+
+<Tabs>
+  <Tab title="none (default)">
+    Velero skips any resource that already exists on the target cluster. No changes are made to existing resources.
+
+    ```bash
+    velero restore create --from-backup backup-1 --existing-resource-policy=none
+    ```
+  </Tab>
+  <Tab title="update">
+    Velero attempts to patch the existing resource to match the backup. If the resource is already identical, Velero only adds `velero.io/backup-name` and `velero.io/restore-name` labels.
+
+    If patching fails, Velero logs a warning and attempts to apply the labels anyway. If that also fails, Velero logs an error and continues to the next resource.
+
+    ```bash
+    velero restore create --from-backup backup-1 --existing-resource-policy=update
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+`update` is a best-effort operation. If the update fails, Velero falls back to the default non-destructive behavior and logs a warning. The `update` policy only applies to Kubernetes resource spec data — it does not restore or overwrite data inside PVs.
+</Note>
+
+## Restore status field
+
+By default, Velero removes the `status` field from all resources before restoring them. Controllers normally set status values during reconciliation.
+
+To restore the `status` field for specific resource types, use the `--status-include-resources` flag:
+
+```bash
+velero restore create --from-backup backup-1 \
+  --status-include-resources foo.bar.io
+```
+
+### Object-level status restoration
+
+As of Velero 1.16, you can control status restoration at the individual object level using annotations. Object-level annotations take precedence over the global `restoreStatus` setting.
+
+**Force status restore for a specific object** — add this annotation to the resource before taking the backup:
+
+```yaml
+metadata:
+  annotations:
+    velero.io/restore-status: "true"
+```
+
+**Prevent status restore for a specific object**, even if its resource type is included in `restoreStatus.includedResources`:
+
+```yaml
+metadata:
+  annotations:
+    velero.io/restore-status: "false"
+```
+
+**Restore status for an entire resource type** via the Restore spec:
+
+```yaml
+apiVersion: velero.io/v1
+kind: Restore
+metadata:
+  name: restore-with-status
+  namespace: velero
+spec:
+  backupName: my-backup
+  restoreStatus:
+    includedResources:
+      - foo.bar.io
+```
+
+**Precedence order**:
+
+1. Object-level annotation (`velero.io/restore-status: "true"` or `"false"`) — overrides everything.
+2. `restoreStatus.includedResources` / `restoreStatus.excludedResources` in the Restore spec.
+3. Default behavior — skip status restoration if no annotation and no matching include rule.
+
+## NodePort and HealthCheckNodePort handling
+
+During a restore, Velero removes **auto-assigned** NodePorts and HealthCheckNodePorts by default. Services receive new auto-assigned values from Kubernetes after restore.
+
+Velero detects **explicitly specified** NodePorts using the `last-applied-configuration` annotation and `managedFields`, and preserves them.
+
+To always preserve NodePorts regardless of how they were assigned — useful in disaster recovery scenarios where load balancers reference specific port numbers — use `--preserve-nodeports`:
+
+```bash
+velero restore create --from-backup backup-1 --preserve-nodeports
+```
+
+<Warning>
+Preserving NodePorts can cause conflicts if the port is already allocated on the target cluster or falls outside the cluster's NodePort range (default: 30000–32767). Velero logs errors for conflicting ports and continues the restore.
+</Warning>
+
+## Restore status phases
+
+| Phase | Description |
+|---|---|
+| `New` | The Restore object was created but not yet picked up by the controller. |
+| `FailedValidation` | The restore spec failed validation and will not run. Check `status.validationErrors`. |
+| `InProgress` | The restore is actively running. |
+| `WaitingForPluginOperations` | Kubernetes resources were restored successfully; async plugin operations are still in progress. |
+| `WaitingForPluginOperationsPartiallyFailed` | Same as above but some errors occurred; the final phase will be `PartiallyFailed`. |
+| `Finalizing` | Async operations completed; the restore is running wrap-up tasks. |
+| `FinalizingPartiallyFailed` | Wrap-up phase with one or more prior errors. |
+| `Completed` | The restore finished successfully with no errors. |
+| `PartiallyFailed` | The restore completed but one or more individual items encountered errors. |
+| `Failed` | The restore was unable to execute. Check `status.failureReason`. |
+
+## Inspecting a restore
+
+### Describe a restore
+
+```bash
+velero restore describe <RESTORE_NAME>
+velero restore describe <RESTORE_NAME> --details
+```
+
+The `--details` flag shows per-resource results including which resources were skipped, failed, or had warnings.
+
+### View restore logs
+
+```bash
+velero restore logs <RESTORE_NAME>
+```
+
+Logs are streamed from object storage where Velero writes them during the restore process.
+
+## Deleting a restore
+
+<Tabs>
+  <Tab title="velero CLI">
+    Deletes the Restore custom resource **and** its log and results files from object storage. Objects created in the cluster by the restore are **not** deleted.
+
+    ```bash
+    velero restore delete <RESTORE_NAME>
+    ```
+  </Tab>
+  <Tab title="kubectl">
+    Deletes only the Restore custom resource. Log and results files in object storage are **not** deleted.
+
+    ```bash
+    kubectl -n velero delete restore <RESTORE_NAME>
+    ```
+  </Tab>
+</Tabs>
+
+## Advanced options
+
+### Write sparse files
+
+When restoring volumes via File System Backup or CSI snapshot data movement, you can write restored files sparsely to save disk space:
+
+```bash
+velero restore create --from-backup backup-1 --write-sparse-files --wait
+```
+
+### Parallel file downloads
+
+Control the number of concurrent file download operations during restore:
+
+```bash
+velero restore create --from-backup backup-1 --parallel-files-download 4 --wait
+```
+
+Set to `0` to use the number of CPUs on the node agent pod (default behavior).

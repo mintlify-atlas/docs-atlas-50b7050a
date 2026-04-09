@@ -1,122 +1,111 @@
 {
   "$schema": "https://mintlify.com/docs.json",
-  "theme": "mint",
-  "name": "Mint Starter Kit",
+  "name": "Velero",
+  "theme": "aspen",
   "colors": {
-    "primary": "#16A34A",
-    "light": "#07C983",
-    "dark": "#15803D"
+    "primary": "#14a2de",
+    "light": "#54bbe6",
+    "dark": "#d0eaf8"
   },
-  "favicon": "/favicon.svg",
+  "favicon": "https://media.brand.dev/a574bf9a-5205-4bbd-a25e-54c72a6aa051.png",
+  "logo": {
+    "light": "https://media.brand.dev/5964d415-7f88-4de9-9e0b-d8720374ab7e.svg",
+    "dark": "https://media.brand.dev/5964d415-7f88-4de9-9e0b-d8720374ab7e.svg"
+  },
+  "navbar": {
+    "primary": {
+      "type": "github",
+      "href": "https://github.com/vmware-tanzu/velero"
+    }
+  },
+  "footer": {
+    "socials": {
+      "github": "https://github.com/vmware-tanzu/velero"
+    }
+  },
   "navigation": {
     "tabs": [
       {
-        "tab": "Guides",
+        "tab": "Documentation",
         "groups": [
           {
-            "group": "Getting started",
+            "group": "Get Started",
             "pages": [
-              "index",
+              "introduction",
               "quickstart",
-              "development"
+              "how-velero-works"
             ]
           },
           {
-            "group": "Customization",
+            "group": "Installation",
             "pages": [
-              "essentials/settings",
-              "essentials/navigation"
+              "install/basic-install",
+              "install/customize-installation",
+              "install/supported-providers",
+              "install/uninstalling"
             ]
           },
           {
-            "group": "Writing content",
+            "group": "Backups",
             "pages": [
-              "essentials/markdown",
-              "essentials/code",
-              "essentials/images",
-              "essentials/reusable-snippets"
+              "backups/backup-reference",
+              "backups/backup-hooks",
+              "backups/scheduled-backups",
+              "backups/resource-filtering"
             ]
           },
           {
-            "group": "AI tools",
+            "group": "Restores",
             "pages": [
-              "ai-tools/cursor",
-              "ai-tools/claude-code",
-              "ai-tools/windsurf"
+              "restores/restore-reference",
+              "restores/restore-hooks",
+              "restores/restore-resource-modifiers",
+              "restores/namespace-remapping"
+            ]
+          },
+          {
+            "group": "Storage & Volumes",
+            "pages": [
+              "storage/locations",
+              "storage/csi-snapshots",
+              "storage/file-system-backup",
+              "storage/volume-group-snapshots"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/performance-guidance",
+              "operations/node-agent-concurrency",
+              "operations/repository-maintenance",
+              "operations/troubleshooting"
             ]
           }
         ]
       },
       {
-        "tab": "API reference",
+        "tab": "Plugins & Extensibility",
         "groups": [
           {
-            "group": "API documentation",
+            "group": "Plugin System",
             "pages": [
-              "api-reference/introduction"
+              "plugins/overview",
+              "plugins/custom-plugins",
+              "plugins/backup-item-actions",
+              "plugins/restore-item-actions"
             ]
           },
           {
-            "group": "Endpoint examples",
+            "group": "API Reference",
             "pages": [
-              "api-reference/endpoint/get",
-              "api-reference/endpoint/create",
-              "api-reference/endpoint/delete",
-              "api-reference/endpoint/webhook"
+              "api/backup",
+              "api/restore",
+              "api/schedule",
+              "api/backup-storage-location"
             ]
           }
         ]
       }
-    ],
-    "global": {
-      "anchors": [
-        {
-          "anchor": "Documentation",
-          "href": "https://mintlify.com/docs",
-          "icon": "book-open-cover"
-        },
-        {
-          "anchor": "Blog",
-          "href": "https://mintlify.com/blog",
-          "icon": "newspaper"
-        }
-      ]
-    }
-  },
-  "logo": {
-    "light": "/logo/light.svg",
-    "dark": "/logo/dark.svg"
-  },
-  "navbar": {
-    "links": [
-      {
-        "label": "Support",
-        "href": "mailto:hi@mintlify.com"
-      }
-    ],
-    "primary": {
-      "type": "button",
-      "label": "Dashboard",
-      "href": "https://dashboard.mintlify.com"
-    }
-  },
-  "contextual": {
-    "options": [
-     "copy",
-     "view",
-     "chatgpt",
-     "claude",
-     "perplexity",
-     "mcp",
-     "cursor",
-     "vscode"
-   ]
-  },
-  "footer": {
-    "socials": {
-      "x": "https://x.com/mintlify",
-      "github": "https://github.com/mintlify",
-      "linkedin": "https://linkedin.com/company/mintlify"
-    }
+    ]
   }
 }

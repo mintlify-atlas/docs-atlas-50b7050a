@@ -1,0 +1,409 @@
+---
+title: "Volume Group Snapshots"
+description: "Create atomic, crash-consistent snapshots of multiple PVCs simultaneously using Kubernetes VolumeGroupSnapshot support in Velero."
+---
+
+Velero supports **Volume Group Snapshots (VGS)**, a Kubernetes feature for creating atomic, crash-consistent snapshots of multiple volumes at the same moment. This is essential for stateful applications that distribute data across several PersistentVolumeClaims (PVCs) and require that all volumes are captured at the exact same point in time to ensure data integrity.
+
+## When to Use Volume Group Snapshots
+
+Consider VGS when:
+
+- Your application uses multiple PVCs that are logically related (e.g., a database with separate data and transaction log volumes)
+- You need write-order consistency across all volumes in a group
+- Your storage provider's CSI driver supports the VolumeGroupSnapshot feature
+
+## Key Concepts
+
+<CardGroup cols={2}>
+  <Card title="VolumeGroupSnapshot (VGS)" icon="layer-group">
+    A request to your storage provider to create a snapshot of a group of volumes simultaneously.
+  </Card>
+  <Card title="VolumeGroupSnapshotContent (VGSC)" icon="database">
+    Represents the actual group snapshot provisioned by the CSI driver, a cluster-scoped resource.
+  </Card>
+  <Card title="VolumeGroupSnapshotClass (VGSClass)" icon="sliders">
+    A cluster-level resource defining the CSI driver and parameters for creating a VGS.
+  </Card>
+  <Card title="VolumeSnapshot / VolumeSnapshotContent" icon="camera">
+    Individual volume snapshots extracted from the VGS. Restore operations work with these standard objects.
+  </Card>
+</CardGroup>
+
+## Prerequisites
+
+<Steps>
+  <Step title="Kubernetes version">
+    Kubernetes 1.20 or later is required:
+
+    ```bash
+    kubectl version --short
+    ```
+  </Step>
+  <Step title="VolumeGroupSnapshot CRDs">
+    Verify the VGS CRDs are installed:
+
+    ```bash
+    kubectl get crd | grep volumegroup
+    ```
+  </Step>
+  <Step title="CSI driver with VGS support">
+    Confirm your CSI driver supports VolumeGroupSnapshots:
+
+    ```bash
+    kubectl get volumegroupsnapshotclass
+    kubectl describe csidriver <your-csi-driver>
+    ```
+  </Step>
+  <Step title="VolumeGroupSnapshotClass with Velero label">
+    Create a `VolumeGroupSnapshotClass` labeled for Velero to discover automatically:
+
+    ```yaml
+    apiVersion: groupsnapshot.storage.k8s.io/v1alpha1
+    kind: VolumeGroupSnapshotClass
+    metadata:
+      name: csi-vgs-class
+      labels:
+        velero.io/csi-volumegroupsnapshot-class: "true"
+    spec:
+      driver: ebs.csi.aws.com
+      deletionPolicy: Delete
+    ```
+
+    Verify the label is present:
+
+    ```bash
+    kubectl get volumegroupsnapshotclass --show-labels
+    ```
+  </Step>
+  <Step title="Default VolumeSnapshotClass">
+    The Kubernetes snapshot controller requires a default `VolumeSnapshotClass` for the same CSI driver. Without it, VGS creation fails with:
+
+    ```
+    VolumeSnapshot has a temporary error Failed to set default snapshot class with error
+    cannot find default snapshot class.
+    ```
+
+    Set a default:
+
+    ```bash
+    kubectl patch volumesnapshotclass <snapshot-class-name> \
+      -p '{"metadata":{"annotations":{"snapshot.storage.kubernetes.io/is-default-class":"true"}}}'
+    ```
+
+    The default `VolumeSnapshotClass` driver must match the CSI driver used by your `VolumeGroupSnapshotClass`.
+  </Step>
+</Steps>
+
+## Enabling VGS Backups
+
+VGS is triggered by labeling your PVCs. Velero automatically detects PVCs with a shared VGS label and groups them for an atomic snapshot.
+
+The default label key Velero uses is `velero.io/volume-group`. Label all PVCs that should be snapshotted together with the same value:
+
+```bash
+kubectl label pvc db-data-pvc velero.io/volume-group=db-cluster-1 -n my-database
+kubectl label pvc db-logs-pvc velero.io/volume-group=db-cluster-1 -n my-database
+```
+
+Or define the labels in your PVC manifests:
+
+```yaml
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: db-data-pvc
+  namespace: my-database
+  labels:
+    velero.io/volume-group: db-cluster-1
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: my-csi-storage-class
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: db-logs-pvc
+  namespace: my-database
+  labels:
+    velero.io/volume-group: db-cluster-1
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+  storageClassName: my-csi-storage-class
+```
+
+<Warning>
+All PVCs in a VGS group must use the same CSI driver and must exist in the same namespace.
+</Warning>
+
+## Workflow Options
+
+Velero automatically selects the appropriate workflow based on your backup configuration:
+
+<Tabs>
+  <Tab title="VGS + Data Movement">
+    **When to use:** You need atomic consistency AND want data stored in object storage for long-term preservation or cross-cloud portability.
+
+    ```bash
+    velero backup create db-backup \
+      --include-namespaces my-database \
+      --snapshot-move-data=true
+    ```
+
+    **What happens:**
+    1. A `VolumeGroupSnapshot` is created for write-order consistency across all labeled PVCs
+    2. Individual `VolumeSnapshot` objects are extracted from the VGS
+    3. `DataUpload` CRs are created to move each volume's data to object storage
+    4. Temporary VGS and VGSContent resources are cleaned up
+
+    **Result:** Volume data stored durably in object storage; no local snapshots retained.
+  </Tab>
+  <Tab title="VGS Without Data Movement">
+    **When to use:** You need atomic consistency with local snapshot storage.
+
+    ```bash
+    velero backup create db-backup \
+      --include-namespaces my-database
+    ```
+
+    **What happens:**
+    1. A `VolumeGroupSnapshot` is created for write-order consistency
+    2. Individual `VolumeSnapshot` objects are extracted from the VGS
+    3. Temporary VGS and VGSContent resources are cleaned up
+
+    **Result:** Individual `VolumeSnapshots` stored on your storage system.
+  </Tab>
+  <Tab title="Individual Snapshots (No VGS)">
+    **When to use:** PVCs have no VGS labels; standard CSI snapshot behavior applies.
+
+    ```bash
+    velero backup create app-backup --include-namespaces my-app
+    ```
+
+    **What happens:**
+    - Individual `VolumeSnapshot` per PVC created independently
+    - No atomic consistency guarantees across volumes
+
+    **Result:** Independent volume snapshots (local or in object storage if `--snapshot-move-data=true`).
+  </Tab>
+</Tabs>
+
+### Choosing the Right Workflow
+
+| Scenario | VGS Labels | Data Movement Flag | Best For |
+|----------|------------|--------------------|----------|
+| Multi-volume app + cross-cloud backup | Yes | `--snapshot-move-data=true` | Distributed databases with portability needs |
+| Multi-volume app + local snapshots | Yes | omitted or `false` | Applications requiring consistency with fast local snapshots |
+| Single volumes or independent backups | No | optional | Simple applications or independent services |
+
+## How VGS Backup Works
+
+<Steps>
+  <Step title="PVC Grouping">
+    When a backup starts, Velero's `PVCAction` plugin scans for PVCs with the VGS label (`velero.io/volume-group` by default). All PVCs in the same namespace with the same label value are collected into a single `ItemBlock` and processed as an atomic unit.
+  </Step>
+  <Step title="Driver Verification and Class Selection">
+    The CSI plugin verifies that all PVCs in the group are managed by the same CSI driver, then determines the correct `VolumeGroupSnapshotClass` based on the `velero.io/csi-volumegroupsnapshot-class: "true"` label.
+  </Step>
+  <Step title="VolumeGroupSnapshot Creation">
+    A `VolumeGroupSnapshot` resource is created, signaling the CSI driver to atomically snapshot the entire group.
+  </Step>
+  <Step title="Individual VolumeSnapshots Extracted">
+    Velero waits for the CSI driver to create individual `VolumeSnapshot` objects from the VGS, then applies backup labels to each for tracking.
+  </Step>
+  <Step title="Cleanup">
+    The temporary `VolumeGroupSnapshot` and `VolumeGroupSnapshotContent` resources are deleted. Only the individual `VolumeSnapshot` objects are retained (and later managed by Velero's lifecycle).
+  </Step>
+</Steps>
+
+## Restore
+
+No special restore configuration is needed. During backup, individual `VolumeSnapshot` objects were created and stored. Restore uses standard volume snapshot restoration:
+
+```bash
+velero restore create test-restore \
+  --from-backup my-app-backup \
+  --namespace-mappings my-database:my-database-restore
+```
+
+<Note>
+Restore does not require VGS support in the destination cluster. You can restore VGS backups to clusters that do not have VGS CRDs installed, providing excellent cross-cluster portability.
+</Note>
+
+## Complete Workflow Example
+
+```bash
+# 1. Create a backup (VGS is triggered automatically by PVC labels)
+velero backup create my-app-backup --include-namespaces my-database
+
+# 2. Monitor backup progress
+velero backup describe my-app-backup
+velero backup logs my-app-backup
+
+# 3. Verify VolumeSnapshots were created from the VGS
+kubectl get volumesnapshot -n my-database --show-labels
+
+# 4. Restore to a test namespace
+kubectl create namespace my-database-restore
+velero restore create test-restore \
+  --from-backup my-app-backup \
+  --namespace-mappings my-database:my-database-restore
+
+# 5. Monitor restore
+velero restore describe test-restore
+velero restore logs test-restore
+
+# 6. Verify restored PVCs
+kubectl get pvc -n my-database-restore --show-labels
+
+# 7. Clean up test resources
+kubectl delete namespace my-database-restore
+```
+
+## Advanced Configuration
+
+### Custom VGS Label Key
+
+You can customize the label key Velero uses to identify VGS groups. Configuration is applied in the following order of precedence:
+
+**Per-Backup (Highest Priority):**
+
+```yaml
+apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: my-app-backup
+  namespace: velero
+spec:
+  volumeGroupSnapshotLabelKey: "my-organization.io/snapshot-group"
+  includedNamespaces:
+    - my-database
+```
+
+**Velero Server Argument (Cluster-Wide Default):**
+
+Pass `--volume-group-snapshot-label-key` when installing or starting the Velero server.
+
+**Default:** `velero.io/volume-group`
+
+### Volume Policies and VGS
+
+Volume policies are evaluated **before** VGS grouping. This allows you to exclude specific PVCs from VGS even if they share the VGS label.
+
+Example: a namespace with mixed storage types where NFS volumes should be excluded:
+
+```yaml
+# Volume policy ConfigMap
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: velero-volume-policies
+  namespace: velero
+data:
+  volume-policy: |
+    version: v1
+    volumePolicies:
+    - conditions:
+        nfs: {}
+      action:
+        type: skip
+```
+
+```yaml
+# Backup referencing the policy
+apiVersion: velero.io/v1
+kind: Backup
+metadata:
+  name: myapp-backup
+spec:
+  includedNamespaces:
+    - my-app
+  volumeGroupSnapshotLabelKey: app.kubernetes.io/instance
+  resourcePolicy:
+    kind: ConfigMap
+    name: velero-volume-policies
+```
+
+If a PVC is excluded by volume policy but has a VGS label, a warning is logged and the VGS proceeds with the remaining PVCs. This prevents a "multiple CSI drivers" error when mixed-driver PVCs share the same label.
+
+## Troubleshooting
+
+<Accordion title="VGS not created — individual snapshots created instead">
+  Check that PVCs have the correct label and all use the same CSI driver:
+
+  ```bash
+  # Verify PVC labels
+  kubectl get pvc -n my-database --show-labels
+
+  # Verify all PVCs use the same CSI driver
+  kubectl get pv \
+    $(kubectl get pvc -n my-database -o jsonpath='{.items[*].spec.volumeName}') \
+    -o jsonpath='{range .items[*]}{.metadata.name}: {.spec.csi.driver}{"\n"}{end}'
+
+  # Check if VolumeGroupSnapshotClass has the required label
+  kubectl get volumegroupsnapshotclass --show-labels
+  ```
+</Accordion>
+
+<Accordion title="Backup fails with 'multiple CSI drivers' error">
+  ```
+  Error backing up item: failed to determine CSI driver for PVCs in VolumeGroupSnapshot group:
+  found multiple CSI drivers: linstor.csi.linbit.com and nfs.csi.k8s.io
+  ```
+
+  **Cause:** PVCs sharing the same VGS label use different CSI drivers (or include non-CSI volumes).
+
+  **Solutions:**
+  1. Use more specific labels that only match PVCs on the same CSI driver
+  2. Use a volume policy to exclude non-CSI or incompatible PVCs (see [Volume Policies and VGS](#volume-policies-and-vgs))
+
+  ```yaml
+  data:
+    volume-policy: |
+      version: v1
+      volumePolicies:
+      - conditions:
+          nfs: {}
+        action:
+          type: skip
+  ```
+</Accordion>
+
+<Accordion title="VGS creation fails with default snapshot class error">
+  ```
+  VolumeSnapshot has a temporary error Failed to set default snapshot class with error
+  cannot find default snapshot class. Snapshot controller will retry later.
+  ```
+
+  Set a default `VolumeSnapshotClass` for the same CSI driver as your `VolumeGroupSnapshotClass`:
+
+  ```bash
+  kubectl patch volumesnapshotclass <snapshot-class-name> \
+    -p '{"metadata":{"annotations":{"snapshot.storage.kubernetes.io/is-default-class":"true"}}}'
+  ```
+
+  Only one `VolumeSnapshotClass` should be marked as default per CSI driver.
+</Accordion>
+
+<Accordion title="Checking Velero logs for VGS activity">
+  ```bash
+  velero backup logs my-app-backup | grep -i "VolumeGroup"
+  kubectl logs -n kube-system -l app=ebs-csi-controller --tail=100
+  ```
+</Accordion>
+
+## Limitations
+
+- All PVCs in a VGS group must use the same CSI driver and be in the same namespace.
+- VGS requires a `VolumeGroupSnapshotClass` with the `velero.io/csi-volumegroupsnapshot-class: "true"` label for automatic discovery.
+- A default `VolumeSnapshotClass` for the same CSI driver must exist in the cluster (required by the Kubernetes snapshot controller).
+- The VolumeGroupSnapshot API was introduced in Kubernetes 1.20 as an alpha feature; verify your Kubernetes version and CSI driver for the appropriate API version support.
+- Restore does not use VGS; it uses the individual `VolumeSnapshot` objects extracted during backup, which means restore is portable to clusters without VGS support.

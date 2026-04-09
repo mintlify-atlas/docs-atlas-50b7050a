@@ -1,0 +1,327 @@
+---
+title: "Troubleshooting"
+description: "Diagnose and resolve common Velero issues including installation failures, stuck backups, restore errors, credential problems, and metrics not appearing."
+---
+
+This page covers common Velero problems and how to diagnose them. If these steps do not resolve your issue, you can file a bug report or ask for help on the `#velero` channel on the Kubernetes Slack server.
+
+## Diagnostic tools
+
+### Generate a debug bundle
+
+The `velero debug` command produces a tarball containing:
+- Velero version information
+- Logs from the Velero server and plugins
+- Velero-managed resources (Backup, Restore, PodVolumeBackup, PodVolumeRestore, etc.)
+- Backup and restore logs (when specified with parameters)
+
+```bash
+velero debug --help
+```
+
+To include logs for a specific backup or restore:
+
+```bash
+velero debug --backup <backup-name>
+velero debug --restore <restore-name>
+```
+
+### Increase log verbosity
+
+Edit the Velero deployment to enable debug-level logging:
+
+```bash
+kubectl edit deployment/velero -n velero
+```
+
+Add `--log-level` and `debug` to the server args:
+
+```yaml
+containers:
+  - name: velero
+    image: velero/velero:latest
+    command:
+      - /velero
+    args:
+      - server
+      - --log-level  # Add this line
+      - debug        # Add this line
+```
+
+<Note>
+Velero plugins run as separate processes and exit when their operation completes. If you see `received EOF, stopping recv loop` in debug logs, this is normal — it indicates a plugin finished executing, not an error.
+</Note>
+
+### File a bug report
+
+The `velero bug` command opens a pre-populated GitHub issue in your browser:
+
+```bash
+velero bug
+```
+
+The command automatically populates the issue with your OS, CPU architecture, `kubectl` client and server versions (if available), and the Velero client version. No data is submitted until you click **Submit new issue** in the GitHub UI.
+
+## Inspecting backups and restores
+
+### Check backup status and details
+
+```bash
+# List all backups
+velero backup get
+
+# Describe a specific backup with detailed status
+velero describe backup <backup-name>
+
+# View logs for a specific backup
+velero backup logs <backup-name>
+```
+
+### Check restore status and details
+
+```bash
+# List all restores
+velero restore get
+
+# Describe a specific restore with warnings and errors
+velero describe restore <restore-name>
+
+# View logs for a specific restore
+velero restore logs <restore-name>
+```
+
+Velero marks restores as `Completed` regardless of whether warnings or errors occurred. Always check the warning and error counts in `velero restore get` output:
+
+```text
+NAME                          BACKUP          STATUS      WARNINGS   ERRORS    CREATED
+backup-test-20170726180512    backup-test     Completed   155        76        2017-07-26 11:41:14 -0400 EDT
+backup-test-2-20170726180514  backup-test-2   Completed   0          0         2017-07-26 13:31:21 -0400 EDT
+```
+
+Use `velero restore describe` to view the full breakdown of errors and warnings:
+
+```bash
+velero restore describe backup-test-20170726180512
+```
+
+Output includes structured error and warning sections:
+
+```text
+Errors:
+  Velero:     <none>           # System-level issues in the Velero server
+  Cluster:    <none>           # Issues restoring cluster-scoped resources
+  Namespaces: <none>           # Per-namespace resource issues
+
+Warnings:
+  Velero:     <none>
+  Cluster:    <none>
+  Namespaces:
+    velero: serviceaccounts "velero" already exists
+            serviceaccounts "default" already exists
+```
+
+- **Errors** indicate incomplete or partial restores.
+- **Warnings** are non-blocking — the restore completed normally but some pre-existing resources were encountered.
+
+## Installation issues
+
+### `invalid configuration: no configuration has been provided`
+
+Velero cannot find a kubeconfig. It looks in these locations in order:
+
+1. Path specified by `--kubeconfig` flag
+2. Path in `$KUBECONFIG` environment variable
+3. `~/.kube/config`
+
+Ensure one of these locations contains a valid kubeconfig for your cluster.
+
+### Backups or restores stuck in `New` phase
+
+This means the Velero controllers are not processing work — usually because the Velero server is not running. Check the pod status and logs:
+
+```bash
+kubectl -n velero describe pods
+kubectl -n velero logs deployment/velero
+```
+
+### `custom resource not found` errors at startup
+
+Velero requires its Custom Resource Definitions to be installed in the cluster. Re-run install to create any missing CRDs:
+
+```bash
+velero install
+```
+
+## Credential issues
+
+### AWS: `NoCredentialProviders: no valid providers in chain`
+
+<Tabs>
+  <Tab title="Using credentials file">
+    The `cloud-credentials` secret has not been created or is not mounted correctly. Verify:
+
+    ```bash
+    # Confirm the secret exists
+    kubectl -n velero get secrets cloud-credentials
+
+    # Check its content
+    kubectl -n velero get secrets cloud-credentials \
+      -ojsonpath={.data.cloud} | base64 --decode
+    ```
+
+    The decoded content should be a valid AWS credentials file:
+
+    ```text
+    [default]
+    aws_access_key_id=<your-access-key-id>
+    aws_secret_access_key=<your-secret-access-key>
+    ```
+
+    Confirm the secret is mounted into the Velero pod:
+
+    ```bash
+    kubectl -n velero get deploy velero \
+      -ojson | jq .spec.template.spec.containers[0].volumeMounts
+    ```
+
+    If file system backup is enabled, also verify the node-agent daemonset mounts the secret:
+
+    ```bash
+    kubectl -n velero get ds node-agent \
+      -ojson | jq .spec.template.spec.containers[0].volumeMounts
+    ```
+
+    Inspect the mounted credentials inside the running pod:
+
+    ```bash
+    kubectl -n velero exec -ti deploy/velero -- bash
+    cat /credentials/cloud
+    ```
+  </Tab>
+  <Tab title="Using kube2iam">
+    Velero cannot read the S3 bucket. Confirm:
+
+    - A Trust Policy document allows the kube2iam role to assume Velero's IAM role
+    - The Velero IAM role has all required S3 permissions
+  </Tab>
+</Tabs>
+
+### Azure: `Failed to refresh the Token` or `adal: Refresh request failed`
+
+The `cloud-credentials` secret is missing or incorrectly mounted. Verify that:
+
+- The `cloud-credentials` secret exists in the Velero namespace
+- It contains all required Azure service principal keys with correct values
+- It is defined as a volume and mounted at `/credentials` in the Velero pod
+
+### GCE/GKE: `open credentials/cloud: no such file or directory`
+
+The GCE service account credentials secret is not mounted. Verify that:
+
+- The `cloud-credentials` secret exists in the Velero namespace
+- It has a single key `cloud` containing the service account JSON
+- It is mounted at `/credentials` in the Velero pod
+
+### Troubleshooting per-location credentials
+
+If a `BackupStorageLocation` or `VolumeSnapshotLocation` uses its own credentials:
+
+```bash
+# Find which secret the BSL references
+BSL_SECRET=$(kubectl get backupstoragelocations.velero.io \
+  -n velero <bsl-name> -ojsonpath={.spec.credential.name})
+BSL_SECRET_KEY=$(kubectl get backupstoragelocations.velero.io \
+  -n velero <bsl-name> -ojsonpath={.spec.credential.key})
+
+# Confirm the secret exists
+kubectl -n velero get secret $BSL_SECRET
+
+# Print and verify its content
+kubectl -n velero get secret $BSL_SECRET \
+  -ojsonpath={.data.$BSL_SECRET_KEY} | base64 --decode
+```
+
+If you get the error `config has invalid keys credentialsFile` in Velero logs, the object storage plugin does not support per-location credentials. Update the plugin to a version that supports this feature.
+
+## Backup and restore issues
+
+### Backup stuck in `InProgress`
+
+Velero cannot resume interrupted backups. If the Velero server or a pod being backed up restarted mid-backup, the backup will be stuck in `InProgress`. Backups in this phase have not uploaded any files to object storage.
+
+Delete the stuck backup and re-run:
+
+```bash
+kubectl delete backup <backup-name> -n <velero-namespace>
+```
+
+### `velero backup logs` returns `SignatureDoesNotMatch`
+
+This error occurs with some S3-compatible storage providers (for example, Ceph RADOS) due to differences in their S3 implementation. To resolve:
+
+- Confirm your S3-compatible layer uses [AWS Signature Version 4](https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-authenticating-requests.html) (e.g., Ceph RADOS v12.2.7 or later)
+- For Ceph, try using a native Ceph account for credentials instead of an external provider such as OpenStack Keystone
+
+### LoadBalancer Service UID changes after restore
+
+Kubernetes automatically regenerates cloud load balancer names based on Service UIDs. Since UIDs change on restore, the cloud load balancer gets a new name. If DNS CNAMEs point to the load balancer DNS name, update them after the restore.
+
+Alternatively, set `spec.loadBalancerIP` on the Service before restore if your cloud provider supports static IP assignment.
+
+### Restore failures caused by admission webhooks
+
+[Admission webhooks](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/) can block or mutate resources as Velero restores them, causing unexpected failures. To work around this:
+
+- Temporarily disable the relevant webhooks during restore, or
+- Write a [restore item action plugin](https://velero.io/docs/main/restore-hooks/) to modify resources before they are submitted to the API server
+
+## Kopia repository ownership mismatch
+
+Velero sets the owner of files in Kopia repositories to `default@default`. If you connect to a Velero-managed Kopia repository with the Kopia CLI, always override the username and hostname to avoid accidentally overwriting this ownership:
+
+```bash
+kopia repository connect <type> --read-only \
+  --bucket=<bucket> \
+  --override-username=default \
+  --override-hostname=default
+```
+
+If you already encounter the error `maintenance must be run by designated user`, restore correct ownership using the Kopia CLI:
+
+```bash
+kopia maintenance set --owner=default@default
+```
+
+Velero does not automatically resolve ownership conflicts. See [issue #9007](https://github.com/vmware-tanzu/velero/issues/9007) for background.
+
+## Metrics not appearing in Prometheus
+
+<Steps>
+  <Step title="Confirm metrics are enabled in the Velero deployment">
+    Check that the Velero pod exposes port 8085:
+
+    ```yaml
+    ports:
+    - containerPort: 8085
+      name: metrics
+      protocol: TCP
+    ```
+
+    The latest Velero Helm charts enable metrics by default.
+  </Step>
+  <Step title="Verify the metrics endpoint is reachable">
+    Port-forward to the Velero pod and check the metrics endpoint:
+
+    ```bash
+    kubectl -n <velero-namespace> port-forward <velero-pod> 8085:8085
+    ```
+
+    Then open `http://localhost:8085/metrics` in a browser. You should see Prometheus-formatted metrics output.
+  </Step>
+  <Step title="Confirm Prometheus scrape annotations">
+    Verify the Velero pod has the annotations that Prometheus uses to discover scrape targets. The Velero Helm chart includes these by default.
+  </Step>
+  <Step title="Check the Prometheus UI for the Velero target">
+    In the Prometheus UI, navigate to **Status → Targets** and confirm the Velero pod appears as an active target being scraped.
+  </Step>
+</Steps>

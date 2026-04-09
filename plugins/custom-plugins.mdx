@@ -1,0 +1,279 @@
+---
+title: "Building Custom Plugins"
+description: "A guide to developing, packaging, and registering custom Velero plugins using the plugin framework."
+---
+
+Velero's plugin architecture allows you to add custom backup and restore functionality without modifying the core Velero binary. A plugin is a standalone Go binary that implements one or more plugin interfaces, plus a small amount of framework boilerplate to expose those implementations over gRPC.
+
+## Prerequisites
+
+Before writing a plugin, ensure you have:
+
+- **Go 1.21+** installed
+- Familiarity with Kubernetes API types (`k8s.io/apimachinery`, `k8s.io/client-go`)
+- A container registry to publish your plugin image
+- The [velero-plugin-example](https://github.com/vmware-tanzu/velero-plugin-example) repository cloned as a starting point
+
+## Plugin Binary Structure
+
+A plugin binary has three parts:
+
+1. **Interface implementations** — structs that implement one or more Velero plugin interfaces (e.g., `BackupItemAction`, `ObjectStore`)
+2. **Initializer functions** — factory functions that the framework calls to create your implementation instances
+3. **`main()` boilerplate** — sets up the plugin server, registers your implementations, and calls `Serve()`
+
+**Minimal `main.go` example:**
+
+```go
+package main
+
+import (
+    "github.com/vmware-tanzu/velero/pkg/plugin/framework"
+    biav2 "github.com/vmware-tanzu/velero/pkg/plugin/velero/backupitemaction/v2"
+)
+
+func main() {
+    framework.NewServer().
+        RegisterBackupItemActionV2("example.io/my-backup-action", newMyBackupItemAction).
+        Serve()
+}
+
+func newMyBackupItemAction(logger logrus.FieldLogger) (interface{}, error) {
+    return &MyBackupItemAction{log: logger}, nil
+}
+```
+
+The `framework.NewServer()` call returns a `Server` instance. You chain `RegisterX` calls to register your plugins, then call `Serve()` to start the gRPC server. The Velero server process connects to this child process and routes plugin calls to your implementations.
+
+## Plugin Kinds
+
+### ObjectStore
+
+Implement `github.com/vmware-tanzu/velero/pkg/plugin/velero.ObjectStore` to provide a custom backup storage backend.
+
+```go
+type ObjectStore interface {
+    Init(config map[string]string) error
+    PutObject(bucket, key string, body io.Reader) error
+    ObjectExists(bucket, key string) (bool, error)
+    GetObject(bucket, key string) (io.ReadCloser, error)
+    ListCommonPrefixes(bucket, prefix, delimiter string) ([]string, error)
+    ListObjects(bucket, prefix string) ([]string, error)
+    DeleteObject(bucket, key string) error
+    CreateSignedURL(bucket, key string, ttl time.Duration) (string, error)
+}
+```
+
+Register with:
+
+```go
+framework.NewServer().
+    RegisterObjectStore("example.io/my-object-store", newMyObjectStore).
+    Serve()
+```
+
+### VolumeSnapshotter
+
+Implement `github.com/vmware-tanzu/velero/pkg/plugin/velero/volumesnapshotter/v1.VolumeSnapshotter` to provide custom volume snapshot creation and restore.
+
+```go
+type VolumeSnapshotter interface {
+    Init(config map[string]string) error
+    CreateVolumeFromSnapshot(snapshotID, volumeType, volumeAZ string, iops *int64) (volumeID string, err error)
+    GetVolumeID(pv runtime.Unstructured) (string, error)
+    SetVolumeID(pv runtime.Unstructured, volumeID string) (runtime.Unstructured, error)
+    GetVolumeInfo(volumeID, volumeAZ string) (string, *int64, error)
+    CreateSnapshot(volumeID, volumeAZ string, tags map[string]string) (snapshotID string, err error)
+    DeleteSnapshot(snapshotID string) error
+}
+```
+
+Register with:
+
+```go
+framework.NewServer().
+    RegisterVolumeSnapshotter("example.io/my-snapshotter", newMyVolumeSnapshotter).
+    Serve()
+```
+
+### BackupItemAction (v2)
+
+Implement `github.com/vmware-tanzu/velero/pkg/plugin/velero/backupitemaction/v2.BackupItemAction` to execute custom logic per item during backup.
+
+```go
+type BackupItemAction interface {
+    Name() string
+    AppliesTo() (velero.ResourceSelector, error)
+    Execute(item runtime.Unstructured, backup *api.Backup) (
+        runtime.Unstructured,
+        []velero.ResourceIdentifier,
+        string,
+        []velero.ResourceIdentifier,
+        error,
+    )
+    Progress(operationID string, backup *api.Backup) (velero.OperationProgress, error)
+    Cancel(operationID string, backup *api.Backup) error
+}
+```
+
+Register with:
+
+```go
+framework.NewServer().
+    RegisterBackupItemActionV2("example.io/my-bia", newMyBackupItemAction).
+    Serve()
+```
+
+### RestoreItemAction (v2)
+
+Implement `github.com/vmware-tanzu/velero/pkg/plugin/velero/restoreitemaction/v2.RestoreItemAction` to execute custom logic per item during restore.
+
+```go
+type RestoreItemAction interface {
+    Name() string
+    AppliesTo() (velero.ResourceSelector, error)
+    Execute(input *velero.RestoreItemActionExecuteInput) (*velero.RestoreItemActionExecuteOutput, error)
+    Progress(operationID string, restore *api.Restore) (velero.OperationProgress, error)
+    Cancel(operationID string, restore *api.Restore) error
+    AreAdditionalItemsReady(additionalItems []velero.ResourceIdentifier, restore *api.Restore) (bool, error)
+}
+```
+
+Register with:
+
+```go
+framework.NewServer().
+    RegisterRestoreItemActionV2("example.io/my-ria", newMyRestoreItemAction).
+    Serve()
+```
+
+### DeleteItemAction
+
+Implement `DeleteItemAction` to run custom cleanup when a backup is deleted.
+
+```go
+framework.NewServer().
+    RegisterDeleteItemAction("example.io/my-dia", newMyDeleteItemAction).
+    Serve()
+```
+
+### ItemBlockAction
+
+Implement `ItemBlockAction` to control which items are backed up together.
+
+```go
+framework.NewServer().
+    RegisterItemBlockAction("example.io/my-iba", newMyItemBlockAction).
+    Serve()
+```
+
+## Registration Functions
+
+The `framework.Server` interface exposes one registration function per plugin kind. All accept a fully-qualified plugin name and a `HandlerInitializer` function:
+
+| Method | Plugin Kind |
+|---|---|
+| `RegisterObjectStore` | ObjectStore |
+| `RegisterVolumeSnapshotter` | VolumeSnapshotter |
+| `RegisterBackupItemAction` | BackupItemAction v1 |
+| `RegisterBackupItemActionV2` | BackupItemAction v2 |
+| `RegisterRestoreItemAction` | RestoreItemAction v1 |
+| `RegisterRestoreItemActionV2` | RestoreItemAction v2 |
+| `RegisterDeleteItemAction` | DeleteItemAction |
+| `RegisterItemBlockAction` | ItemBlockAction |
+
+Each method has a plural variant (e.g., `RegisterObjectStores`) that accepts a `map[string]HandlerInitializer` for registering multiple plugins of the same kind in one call.
+
+A `HandlerInitializer` is a function with this signature:
+
+```go
+func(logger logrus.FieldLogger) (interface{}, error)
+```
+
+The logger provided is configured to emit structured log entries into Velero's server log at the appropriate level.
+
+## Building the Plugin Binary
+
+Compile your plugin as a standard Go binary. Cross-compile for `linux/amd64` if you're building on macOS or Windows:
+
+```bash
+GOOS=linux GOARCH=amd64 go build -o velero-plugin-example .
+```
+
+## Packaging as a Container Image
+
+The plugin binary must be delivered as a container image that copies the binary to `/target` in its entrypoint. This is the shared `emptyDir` volume that the Velero server reads from.
+
+**Dockerfile:**
+
+```dockerfile
+FROM gcr.io/distroless/base-debian12
+COPY velero-plugin-example /velero-plugin-example
+USER nonroot:nonroot
+ENTRYPOINT ["/velero-plugin-example"]
+CMD [""]
+```
+
+<Note>
+The binary must copy itself into `/target` at container startup. Many plugin authors use a separate `Dockerfile` entrypoint script or a multi-stage build to handle this. See the [velero-plugin-example](https://github.com/vmware-tanzu/velero-plugin-example) for a working Dockerfile pattern.
+</Note>
+
+**Build and push:**
+
+```bash
+docker build -t example.io/velero-plugin-example:v1.0.0 .
+docker push example.io/velero-plugin-example:v1.0.0
+```
+
+## Installing the Plugin
+
+After publishing, install the plugin into your Velero deployment:
+
+```bash
+velero plugin add example.io/velero-plugin-example:v1.0.0
+```
+
+This patches the Velero deployment to add the plugin image as an init container and restarts the pod. Verify the plugin loaded:
+
+```bash
+velero plugin get
+```
+
+## Testing
+
+The [velero-plugin-example](https://github.com/vmware-tanzu/velero-plugin-example) repository provides a working reference implementation with:
+
+- Example `ObjectStore`, `BackupItemAction`, and `RestoreItemAction` implementations
+- A `Makefile` for building and pushing the plugin image
+- Unit test patterns using the mock interfaces in `pkg/plugin/velero/mocks/`
+
+To run tests against your plugin, use Velero's mock interfaces:
+
+```go
+import "github.com/vmware-tanzu/velero/pkg/plugin/velero/mocks"
+
+mockBIA := &mocks.BackupItemAction{}
+mockBIA.On("AppliesTo").Return(velero.ResourceSelector{
+    IncludedResources: []string{"pods"},
+}, nil)
+```
+
+## Plugin Configuration
+
+If your plugin requires runtime configuration, use the ConfigMap-based convention. Create a ConfigMap in the `velero` namespace with appropriate labels:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: my-plugin-config
+  namespace: velero
+  labels:
+    velero.io/plugin-config: ""
+    example.io/my-backup-action: BackupItemAction
+data:
+  endpoint: https://my-backend.example.io
+  timeout: 30s
+```
+
+Read the ConfigMap from within your plugin using a Kubernetes client initialized in your `Init` or initializer function.

@@ -1,0 +1,171 @@
+---
+title: "How Velero works"
+description: "Understand Velero's CRD-based architecture, backup and restore workflows, scheduled backups, TTL expiration, and object storage sync."
+---
+
+Each Velero operation — on-demand backup, scheduled backup, restore — is a custom resource defined by a Kubernetes Custom Resource Definition (CRD) and stored in etcd. Velero also includes controllers that watch for these custom resources and execute the corresponding operations.
+
+You can back up or restore all objects in your cluster, or filter by resource type, namespace, and label selector.
+
+## Architecture overview
+
+Velero runs as a deployment inside your Kubernetes cluster. It installs a set of CRDs that represent operations:
+
+| CRD | Purpose |
+|-----|---------|
+| `Backup` | Represents a single backup operation |
+| `Restore` | Represents a restore operation from a backup |
+| `Schedule` | Defines a recurring backup using a cron expression |
+| `BackupStorageLocation` | Points to an object storage bucket for storing backups |
+| `VolumeSnapshotLocation` | Points to a block storage provider for snapshotting PVs |
+| `DownloadRequest` | Used internally to retrieve logs and results |
+| `DeleteBackupRequest` | Triggers deletion of a backup and its associated data |
+
+When you run a `velero` CLI command, the client creates one of these objects in the Kubernetes API. A controller running in the Velero server pod detects the new object and carries out the operation. This means Velero's state is fully represented in your cluster — no separate database is needed.
+
+## On-demand backups
+
+A backup captures Kubernetes object definitions and, optionally, persistent volume snapshots.
+
+### What a backup contains
+
+1. A tarball of Kubernetes resource definitions, uploaded to object storage.
+2. Disk snapshots of persistent volumes, if your cluster and storage provider support them and you have not disabled snapshots.
+
+You can attach [backup hooks](/backups/backup-hooks) to execute commands inside containers before or after the backup — for example, to flush a database's in-memory buffers to disk before snapshotting.
+
+<Warning>
+  Cluster backups are not strictly atomic. If Kubernetes objects are being created or modified at the moment the backup runs, they may not be included. The probability of capturing inconsistent state is low, but it is possible.
+</Warning>
+
+### Backup workflow
+
+When you run `velero backup create <backup-name>`:
+
+<Steps>
+  <Step title="Backup object created">
+    The Velero CLI makes a call to the Kubernetes API server to create a `Backup` custom resource object.
+  </Step>
+  <Step title="BackupController validates the request">
+    The `BackupController` running in the Velero server pod detects the new `Backup` object and performs validation — checking that the backup storage location exists, is writable, and that any specified resource filters are valid.
+  </Step>
+  <Step title="Resources are collected">
+    The `BackupController` queries the Kubernetes API server to collect all resources that match the backup's scope (all namespaces, or a filtered set by namespace, resource type, or label selector).
+  </Step>
+  <Step title="Backup is uploaded">
+    The collected resource definitions are serialized and compressed into a tarball. The `BackupController` uploads this file to the configured object storage service (for example, an AWS S3 bucket). Persistent volume snapshots are triggered via the cloud provider's API if snapshots are enabled.
+  </Step>
+</Steps>
+
+By default, `velero backup create` snapshots any persistent volumes in scope. To disable snapshots, pass `--snapshot-volumes=false`. Run `velero backup create --help` to see all available flags.
+
+## Scheduled backups
+
+The `Schedule` CRD lets you run backups automatically at recurring intervals. You define the schedule using a standard cron expression.
+
+```bash
+# Back up the entire cluster every night at 1:00 AM UTC
+velero schedule create nightly-cluster-backup --schedule="0 1 * * *"
+
+# Back up a specific namespace every six hours
+velero schedule create frequent-app-backup \
+  --schedule="0 */6 * * *" \
+  --include-namespaces my-app
+```
+
+Velero names backups created from a schedule as `<SCHEDULE NAME>-<TIMESTAMP>`, where the timestamp is formatted as `YYYYMMDDhhmmss`. The first backup runs at the next scheduled time after the `Schedule` object is created.
+
+<Tip>
+  You can combine `--schedule` with `--ttl` to automatically expire old backups. For example, `--ttl 168h` retains backups for seven days.
+</Tip>
+
+## Restore workflow
+
+A restore recreates resources from a previously taken backup into a target cluster. Velero supports restoring all objects from a backup or a [filtered subset](/backups/resource-filtering). You can also remap namespaces — for example, restore objects originally in `production` into a namespace called `staging`.
+
+When you run `velero restore create --from-backup <backup-name>`:
+
+<Steps>
+  <Step title="Restore object created">
+    The Velero CLI creates a `Restore` custom resource in the Kubernetes API server.
+  </Step>
+  <Step title="RestoreController validates the request">
+    The `RestoreController` detects the new `Restore` object and validates it — confirming the referenced backup exists and is in a `Completed` state.
+  </Step>
+  <Step title="Backup data is fetched and preprocessed">
+    The `RestoreController` downloads the backup tarball from object storage and preprocesses the backed-up resources. This includes checking that the [API versions used at backup time](#backed-up-api-versions) are available on the target cluster.
+  </Step>
+  <Step title="Resources are restored one at a time">
+    The `RestoreController` iterates over eligible resources and applies them to the target cluster. Velero performs a non-destructive restore by default — if a resource already exists, it is skipped. Pass `--existing-resource-policy=update` to overwrite existing resources instead.
+  </Step>
+</Steps>
+
+<Note>
+  During a restore, you can configure a `BackupStorageLocation` to be read-only to prevent accidental backup creation or deletion while the restore is in progress.
+</Note>
+
+## Backed-up API versions
+
+Velero backs up resources using the Kubernetes API server's *preferred version* for each API group and resource type. When restoring, the same API group/version must be available on the target cluster.
+
+For example, if the source cluster exposes `things/v1alpha1`, `things/v1beta1`, and `things/v1`, and the preferred version is `things/v1`, all `gizmos` resources are backed up from the `things/v1` endpoint. To restore successfully, the target cluster must have `things/v1` available — it does not need to be the preferred version, but it must exist.
+
+<Warning>
+  If the target cluster does not have the API version used at backup time, restoring those resources will fail. Verify API version compatibility before restoring to a cluster running a significantly different Kubernetes version.
+</Warning>
+
+## Backup expiration (TTL)
+
+When you create a backup, you can set a TTL (time to live) using the `--ttl` flag. The TTL accepts a duration in hours, minutes, and seconds:
+
+```bash
+# Retain this backup for 72 hours
+velero backup create my-backup --ttl 72h0m0s
+```
+
+If no TTL is set, Velero applies a default of **30 days**.
+
+When a backup expires, Velero removes:
+
+- The `Backup` custom resource from the cluster
+- The backup tarball from object storage
+- All associated persistent volume snapshots
+- All `Restore` objects created from this backup
+
+Expiration is not applied immediately. The `gc-controller` runs a reconciliation loop every hour by default. You can adjust this frequency with `--garbage-collection-frequency <DURATION>` on the Velero server.
+
+If a backup fails to delete, Velero adds a label `velero.io/gc-failure=<Reason>` to the `Backup` object. You can filter for failed deletions using this label. The implemented reasons are:
+
+| Reason | Description |
+|--------|-------------|
+| `BSLNotFound` | The backup storage location no longer exists |
+| `BSLCannotGet` | The storage location exists but cannot be retrieved from the API server |
+| `BSLReadOnly` | The storage location is configured as read-only |
+
+## Object storage sync
+
+Velero treats object storage as the source of truth. It continuously reconciles the `Backup` objects in your cluster against the backup files present in object storage.
+
+- If a properly formatted backup file exists in the bucket but no corresponding `Backup` resource exists in the cluster, Velero creates the `Backup` object from the data in storage. This allows restores to work after a cluster migration, where the original `Backup` objects no longer exist.
+- If a `Completed` `Backup` object exists in Kubernetes but its tarball is absent from object storage, Velero deletes the `Backup` resource from Kubernetes.
+
+<Note>
+  Backups with a `Failed` or `PartiallyFailed` status are not removed by object storage sync, even if their tarball is absent.
+</Note>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Backup reference" icon="database" href="/backups/backup-reference">
+    Full reference for backup flags, hooks, resource filtering, and labels.
+  </Card>
+  <Card title="Restore reference" icon="rotate-left" href="/restores/restore-reference">
+    Restore flags, namespace remapping, existing resource policies, and hooks.
+  </Card>
+  <Card title="Scheduled backups" icon="clock" href="/backups/scheduled-backups">
+    Create and manage recurring backups with cron schedules.
+  </Card>
+  <Card title="Storage locations" icon="hard-drive" href="/storage/locations">
+    Configure backup storage locations and volume snapshot locations.
+  </Card>
+</CardGroup>

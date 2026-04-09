@@ -1,0 +1,156 @@
+---
+title: "Basic Install"
+description: "Install the Velero CLI and deploy server components into your Kubernetes cluster."
+---
+
+Use this page to get a basic installation of Velero up and running. For advanced options such as priority classes, resource limits, and feature flags, see [Customize Installation](/install/customize-installation).
+
+## Prerequisites
+
+- A Kubernetes cluster, v1.16 or later, with DNS and container networking enabled. See the [Velero compatibility matrix](https://github.com/vmware-tanzu/velero#velero-compatibility-matrix) for supported Kubernetes versions.
+- `kubectl` installed locally and configured to access your cluster.
+
+Velero uses object storage to store backups and associated artifacts. It also optionally integrates with supported block storage systems to snapshot persistent volumes. Before starting, identify the object storage provider and any block storage providers you plan to use from the list of [supported providers](/install/supported-providers).
+
+<Note>
+  If your object storage provider differs from your volume snapshot provider, follow the installation instructions for your object storage provider first, then [add your volume snapshot provider](/install/customize-installation#install-an-additional-volume-snapshot-provider) separately.
+</Note>
+
+### Windows workloads
+
+Velero supports backup and restore of Windows workloads, both stateless and stateful. The node-agent and data mover pods can run on Windows nodes, but the Velero server itself runs on Linux nodes only. At least one Linux node is required in the cluster. See the [Windows workloads documentation](https://velero.io/docs/main/backup-restore-windows/) for details.
+
+## Install the CLI
+
+<CodeGroup>
+
+```bash macOS (Homebrew)
+brew install velero
+```
+
+```bash Linux / macOS (GitHub release)
+# 1. Download the latest release tarball for your platform from:
+# https://github.com/vmware-tanzu/velero/releases/latest
+
+# 2. Extract the archive
+tar -xvf <RELEASE-TARBALL-NAME>.tar.gz
+
+# 3. Move the binary into your PATH
+mv velero /usr/local/bin/velero
+```
+
+```powershell Windows (Chocolatey)
+choco install velero
+```
+
+</CodeGroup>
+
+Verify the installation:
+
+```bash
+velero version --client-only
+```
+
+## Install server components
+
+Velero uses storage provider plugins to integrate with various storage systems. The exact `velero install` command depends on your chosen provider. Find provider-specific setup instructions on the [supported providers](/install/supported-providers) page.
+
+The two supported installation methods are:
+
+- The `velero install` CLI command (covered below)
+- The [Helm chart](https://vmware-tanzu.github.io/helm-charts/)
+
+### Install with the CLI
+
+<Steps>
+  <Step title="Choose your provider and obtain credentials">
+    Identify your object storage provider from the [supported providers](/install/supported-providers) list and follow the provider's setup instructions to obtain a credentials file (e.g., an AWS IAM credentials file or a GCP service account JSON).
+  </Step>
+
+  <Step title="Run velero install">
+    Run `velero install` with the flags for your provider. The `--plugins` flag specifies the container image for the provider plugin, `--provider` names the provider, `--bucket` is the object storage bucket, and `--secret-file` points to your credentials file.
+
+    <Tabs>
+      <Tab title="AWS">
+        ```bash
+        velero install \
+          --provider aws \
+          --plugins velero/velero-plugin-for-aws:v1.10.0 \
+          --bucket <YOUR_BUCKET> \
+          --secret-file ./credentials-velero \
+          --backup-location-config region=<AWS_REGION> \
+          --snapshot-location-config region=<AWS_REGION>
+        ```
+      </Tab>
+      <Tab title="GCP">
+        ```bash
+        velero install \
+          --provider gcp \
+          --plugins velero/velero-plugin-for-gcp:v1.10.0 \
+          --bucket <YOUR_BUCKET> \
+          --secret-file ./gcp-service-account.json
+        ```
+      </Tab>
+      <Tab title="Azure">
+        ```bash
+        velero install \
+          --provider azure \
+          --plugins velero/velero-plugin-for-microsoft-azure:v1.10.0 \
+          --bucket $BLOB_CONTAINER \
+          --secret-file ./credentials-velero \
+          --backup-location-config resourceGroup=$AZURE_BACKUP_RESOURCE_GROUP,storageAccount=$AZURE_STORAGE_ACCOUNT_ID \
+          --snapshot-location-config apiTimeout=<YOUR_TIMEOUT>
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+
+  <Step title="Verify the deployment">
+    Check that the Velero deployment is running:
+
+    ```bash
+    kubectl get deployment velero -n velero
+    ```
+
+    Inspect Velero server logs:
+
+    ```bash
+    kubectl logs deployment/velero -n velero
+    ```
+  </Step>
+</Steps>
+
+### Using workload identity (no credentials file)
+
+If you use an alternate identity mechanism that does not require a credentials file — such as kube2iam/kiam on AWS or Workload Identity on GKE — pass `--no-secret` instead of `--secret-file`:
+
+```bash
+velero install \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket <YOUR_BUCKET> \
+  --backup-location-config region=<AWS_REGION> \
+  --snapshot-location-config region=<AWS_REGION> \
+  --no-secret \
+  --pod-annotations iam.amazonaws.com/role=arn:aws:iam::<AWS_ACCOUNT_ID>:role/<VELERO_ROLE_NAME>
+```
+
+### Install without a default backup location
+
+If you need to configure backup storage locations after install, use `--no-default-backup-location` to skip creating one during installation:
+
+```bash
+velero install \
+  --plugins <PLUGIN_IMAGE> \
+  --no-default-backup-location \
+  --no-secret
+```
+
+## Shell autocompletion
+
+For CLI autocompletion setup, see the [shell completion section](/install/customize-installation#enabling-shell-autocompletion) in the Customize Installation page.
+
+## Next steps
+
+- [Customize Installation](/install/customize-installation) — configure resource limits, priority classes, feature flags, and more.
+- [Supported Providers](/install/supported-providers) — browse all available storage provider plugins.

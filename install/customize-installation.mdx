@@ -1,0 +1,493 @@
+---
+title: "Customize Installation"
+description: "Configure Velero's install flags, resource requests, priority classes, feature flags, and CLI options."
+---
+
+After completing a [basic install](/install/basic-install), you can tune Velero's behavior using the flags and options described on this page. Re-running `velero install` with additional flags on an existing installation is supported — use `--apply` to update resources in place.
+
+## Core install flags
+
+The table below covers the most important flags accepted by `velero install`. Run `velero install --help` for the complete list.
+
+| Flag | Description |
+|---|---|
+| `--plugins` | Plugin container images to install. At least one is required. |
+| `--provider` | Provider name for backup and volume storage (e.g., `aws`, `gcp`, `azure`). |
+| `--bucket` | Name of the object storage bucket where backups are stored. |
+| `--secret-file` | Path to a credentials file for the backup and volume provider. |
+| `--no-secret` | Confirm that no credentials file is needed (use with workload identity). |
+| `--namespace` | Namespace to install Velero into (default: `velero`). |
+| `--image` | Override the container image used for the Velero and node-agent pods. |
+| `--use-node-agent` | Deploy the node-agent DaemonSet (required for file system backup and CSI data movement). |
+| `--privileged-node-agent` | Run node-agent pods in privileged mode (required for block volume backup). |
+| `--use-volume-snapshots` | Create a volume snapshot location automatically (default: `true`). |
+| `--features` | Comma-separated list of feature flags to enable on the server and node-agent. |
+| `--pod-annotations` | Annotations to add to Velero and node-agent pods. Format: `key1=value1,key2=value2`. |
+| `--pod-labels` | Labels to add to Velero and node-agent pods. Format: `key1=value1,key2=value2`. |
+| `--sa-annotations` | Annotations to add to the Velero ServiceAccount (e.g., for GKE Workload Identity). |
+| `--backup-location-config` | Key-value config for the backup storage location (e.g., `region=us-east-1`). |
+| `--snapshot-location-config` | Key-value config for the volume snapshot location. |
+| `--no-default-backup-location` | Skip creating a default backup storage location during install. |
+| `--dry-run` | Generate Kubernetes manifests without applying them to the cluster. Use with `-o yaml`. |
+| `--apply` | Apply changes to existing resources instead of creating new ones. |
+| `--wait` | Wait for the Velero deployment to become ready before returning. |
+| `--default-volumes-to-fs-backup` | Back up all pod volumes using file system backup by default. Requires `--use-node-agent`. |
+| `--default-snapshot-move-data` | Move snapshot data by default for all snapshots that support data movement. |
+| `--kubelet-root-dir` | Override the kubelet root directory mounted by node-agent (default: `/var/lib/kubelet`). |
+| `--crds-only` | Only install CustomResourceDefinitions; useful when updating CRDs on an existing install. |
+| `--cacert` | Path to a CA certificate bundle for verifying TLS connections to the object store. |
+| `--restore-only` | Run the Velero server in restore-only mode — no new backups will be created. |
+| `--uploader-type` | Uploader type for pod volume data transfer. Supported value: `kopia` (default). |
+| `--use-node-agent-windows` | Deploy a node-agent DaemonSet for Windows nodes (in addition to Linux). |
+| `--schedule-skip-immediately` | Skip the first scheduled backup immediately after creating a schedule (default: `false`). |
+| `--disable-informer-cache` | Disable informer cache for Get calls during restore. Can speed up restores with many existing resources, at the cost of higher Velero memory usage. |
+| `--node-agent-disable-host-path` | Do not mount the pod volume host path to the node-agent. Only applicable if node-agent is not used for fs-backup. |
+| `--service-account-name` | Name of an existing ServiceAccount to use for Velero and node-agent pods (must be pre-created with appropriate RBAC). |
+
+## Plugins
+
+At least one plugin must be provided via `--plugins`. See [supported providers](/install/supported-providers) for available plugin images.
+
+```bash
+velero install \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero \
+  --backup-location-config region=us-east-1
+```
+
+## Install in a custom namespace
+
+Velero is installed in the `velero` namespace by default. To install into a different namespace, pass `--namespace`:
+
+```bash
+velero install \
+  --namespace my-velero \
+  --provider gcp \
+  --plugins velero/velero-plugin-for-gcp:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./gcp-service-account.json
+```
+
+## Enable file system backup
+
+File system backup (FSB) uses the node-agent DaemonSet to back up pod volume data directly from the filesystem. It is disabled by default.
+
+```bash
+velero install \
+  --use-node-agent \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero \
+  --backup-location-config region=us-east-1
+```
+
+To default all pod volumes to file system backup without requiring per-pod annotations:
+
+```bash
+velero install \
+  --use-node-agent \
+  --default-volumes-to-fs-backup \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero \
+  --backup-location-config region=us-east-1
+```
+
+<Note>
+  For OpenShift clusters, fs-backup pods may need to run in a privileged security context. Set `privilegedFsBackup: true` in the node-agent ConfigMap.
+</Note>
+
+## Updating an existing installation
+
+Use `--apply` to update resources in an existing Velero installation using server-side apply. Ensure you pass all previously used flags to avoid unintended changes.
+
+```bash
+velero install --apply \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero \
+  --backup-location-config region=us-east-1 \
+  --use-node-agent
+```
+
+## Customize resource requests and limits
+
+### Default values
+
+| Setting | Velero pod default | Node-agent pod default |
+|---|---|---|
+| CPU request | `500m` | none |
+| Memory request | `128Mi` | none |
+| CPU limit | `1000m` (1 CPU) | none |
+| Memory limit | `512Mi` | none |
+
+Node-agent pods have no resource constraints by default so that backup and restore operations are not throttled. The Velero maintainers recommend testing to find appropriate limits for your workloads.
+
+### Set resource limits at install time
+
+```bash
+velero install \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero \
+  --velero-pod-cpu-request 500m \
+  --velero-pod-mem-request 128Mi \
+  --velero-pod-cpu-limit 1000m \
+  --velero-pod-mem-limit 512Mi \
+  --use-node-agent \
+  --node-agent-pod-cpu-request 500m \
+  --node-agent-pod-mem-request 256Mi \
+  --node-agent-pod-cpu-limit 2000m \
+  --node-agent-pod-mem-limit 1024Mi \
+  --maintenance-job-cpu-request 100m \
+  --maintenance-job-mem-request 128Mi \
+  --maintenance-job-cpu-limit 500m \
+  --maintenance-job-mem-limit 256Mi
+```
+
+Resource values follow the standard [Kubernetes resource format](https://kubernetes.io/docs/concepts/configuration/manage-compute-resources-container/).
+
+### Update resource limits after install
+
+<Tabs>
+  <Tab title="Velero pod">
+    ```bash
+    kubectl patch deployment velero -n velero --patch \
+      '{"spec":{"template":{"spec":{"containers":[{"name": "velero", "resources": {"limits":{"cpu": "1", "memory": "512Mi"}, "requests": {"cpu": "500m", "memory": "128Mi"}}}]}}}}'
+    ```
+  </Tab>
+  <Tab title="Node-agent pod">
+    ```bash
+    kubectl patch daemonset node-agent -n velero --patch \
+      '{"spec":{"template":{"spec":{"containers":[{"name": "node-agent", "resources": {"limits":{"cpu": "1", "memory": "1024Mi"}, "requests": {"cpu": "500m", "memory": "512Mi"}}}]}}}}'
+    ```
+  </Tab>
+</Tabs>
+
+To extend the file system backup timeout (default 240 minutes), edit the Velero deployment and add `--fs-backup-timeout` to the container args:
+
+```bash
+kubectl edit deploy velero -n velero
+```
+
+```yaml
+spec:
+  template:
+    spec:
+      containers:
+      - args:
+        - --fs-backup-timeout=240m
+```
+
+### Ephemeral storage
+
+Velero does not set ephemeral storage limits at install time. Object storage plugins typically fit within 100MB. Adjust limits after install if your cluster enforces ephemeral storage quotas.
+
+## Priority classes for Velero components
+
+Priority classes influence scheduling and eviction behavior in resource-constrained clusters. Priority classes must exist in the cluster before you run `velero install`.
+
+### Velero server and node-agent
+
+```bash
+velero install \
+  --server-priority-class-name <SERVER_PRIORITY_CLASS> \
+  --node-agent-priority-class-name <NODE_AGENT_PRIORITY_CLASS> \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero
+```
+
+### Data mover pods (node-agent ConfigMap)
+
+```bash
+kubectl create configmap node-agent-config -n velero --from-file=config.json=/dev/stdin <<'EOF'
+{
+    "priorityClassName": "low-priority"
+}
+EOF
+
+velero install \
+  --node-agent-configmap node-agent-config \
+  --use-node-agent \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero
+```
+
+### Maintenance jobs (repository maintenance ConfigMap)
+
+```bash
+kubectl create configmap repo-maintenance-job-config -n velero --from-file=config.json=/dev/stdin <<'EOF'
+{
+    "global": {
+        "priorityClassName": "low-priority"
+    }
+}
+EOF
+
+velero install \
+  --repo-maintenance-job-configmap repo-maintenance-job-config \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero
+```
+
+## Enable feature flags
+
+New Velero features are released behind feature flags. Pass a comma-separated list to `--features` to enable them. Feature flags are applied to both the Velero deployment and the node-agent DaemonSet when `--use-node-agent` is set.
+
+### Enable CSI snapshotting
+
+```bash
+velero install \
+  --features=EnableCSI \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero
+```
+
+### Enable multiple API group versions
+
+```bash
+velero install \
+  --features=EnableAPIGroupVersions \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero
+```
+
+### Enable multiple features
+
+```bash
+velero install \
+  --features=EnableCSI,EnableAPIGroupVersions \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero
+```
+
+### Modify features on a running installation
+
+Edit the Velero deployment and node-agent DaemonSet directly:
+
+```bash
+kubectl -n velero edit deploy/velero
+kubectl -n velero edit daemonset/node-agent
+```
+
+### Client-side feature flags
+
+Some features require the flag on the client rather than (or in addition to) the server. Set persistent client features using the `velero client config` command:
+
+```bash
+velero client config set features=feature1,feature2
+```
+
+This writes the config to `$HOME/.config/velero/config.json`. Remove all client feature flags with:
+
+```bash
+velero client config set features=
+```
+
+## CLI configuration
+
+### Colored output
+
+Velero CLI uses colored output for commands like `velero describe`. Disable color output permanently:
+
+```bash
+velero client config set colorized=false
+```
+
+The `--colorized=true` CLI flag overrides the config file setting.
+
+## Install an additional volume snapshot provider
+
+Velero supports using a different provider for volume snapshots than for object storage (for example, AWS S3 for object storage and Portworx for block volumes).
+
+<Steps>
+  <Step title="Install Velero with your object storage provider">
+    Follow the standard install instructions for your object storage provider.
+  </Step>
+
+  <Step title="Add the volume snapshot plugin">
+    Add the volume snapshot provider's plugin image. Check your provider's documentation for the correct image:
+
+    ```bash
+    velero plugin add <registry/image:version>
+    ```
+  </Step>
+
+  <Step title="Create a volume snapshot location">
+    Configure a snapshot location for the new provider:
+
+    ```bash
+    velero snapshot-location create <NAME> \
+      --provider <PROVIDER-NAME> \
+      [--config <PROVIDER-CONFIG>]
+    ```
+  </Step>
+</Steps>
+
+## Configure additional storage locations
+
+`velero install` supports configuring at most one backup storage location and one snapshot location. To add more after installation:
+
+```bash
+# Add a backup storage location
+velero backup-location create backups-secondary \
+  --provider aws \
+  --bucket velero-backups-secondary \
+  --config region=us-west-2
+
+# Set a location as default
+velero backup-location set backups-primary --default
+
+# Remove default from a location
+velero backup-location set backups-primary --default=false
+
+# Add a volume snapshot location
+velero snapshot-location create snapshots-secondary \
+  --provider aws \
+  --config region=us-west-2
+```
+
+## Generate YAML without applying
+
+Use `--dry-run -o yaml` to generate the Kubernetes manifests without applying them. This is useful for GitOps workflows or bespoke customization:
+
+```bash
+velero install \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero \
+  --dry-run -o yaml > velero-install.yaml
+```
+
+## Advanced configuration with external ConfigMaps
+
+Velero supports external ConfigMaps for advanced behavioral configuration. From v1.17, Velero validates these ConfigMaps at install time and will fail early if they are missing or invalid.
+
+When using ConfigMaps, follow this workflow:
+
+```bash
+# 1. Create the namespace
+kubectl create ns velero
+
+# 2. Add Pod Security Admission labels
+kubectl label ns velero pod-security.velero.io/enforce=privileged
+
+# 3. Create the required ConfigMaps (see examples above)
+
+# 4. Run velero install referencing the ConfigMaps
+velero install \
+  --provider aws \
+  --plugins velero/velero-plugin-for-aws:v1.10.0 \
+  --bucket my-backups \
+  --secret-file ./credentials-velero \
+  --backup-repository-configmap=<BACKUP_REPO_CONFIGMAP> \
+  --node-agent-configmap=<NODE_AGENT_CONFIGMAP> \
+  --repo-maintenance-job-configmap=<REPO_MAINTENANCE_CONFIGMAP>
+```
+
+The supported ConfigMap flags are:
+
+| Flag | Purpose |
+|---|---|
+| `--backup-repository-configmap` | Backup repository configuration |
+| `--node-agent-configmap` | Node-agent concurrency and behavior configuration |
+| `--repo-maintenance-job-configmap` | Repository maintenance job configuration |
+
+## Enabling shell autocompletion
+
+Velero CLI provides autocompletion for Bash and Zsh.
+
+<Tabs>
+  <Tab title="Bash (Linux)">
+    Install `bash-completion` if not already present:
+
+    ```bash
+    apt-get install bash-completion
+    # or
+    yum install bash-completion
+    ```
+
+    Source completion in your shell session or persist it:
+
+    ```bash
+    # Option 1: Add to ~/.bashrc
+    echo 'source <(velero completion bash)' >>~/.bashrc
+
+    # Option 2: Write to completion directory
+    velero completion bash >/etc/bash_completion.d/velero
+    ```
+
+    If you have an alias for velero:
+
+    ```bash
+    echo 'alias v=velero' >>~/.bashrc
+    echo 'complete -F __start_velero v' >>~/.bashrc
+    ```
+  </Tab>
+  <Tab title="Bash (macOS)">
+    Velero completion requires bash-completion v2 and Bash 4.1+. Install via Homebrew:
+
+    ```bash
+    brew install bash-completion@2
+    ```
+
+    Add to `~/.bashrc`:
+
+    ```bash
+    export BASH_COMPLETION_COMPAT_DIR="/usr/local/etc/bash_completion.d"
+    [[ -r "/usr/local/etc/profile.d/bash_completion.sh" ]] && . "/usr/local/etc/profile.d/bash_completion.sh"
+    ```
+
+    Enable completion:
+
+    ```bash
+    # Option 1: Add to ~/.bashrc
+    echo 'source <(velero completion bash)' >>~/.bashrc
+
+    # Option 2: Write to completion directory
+    velero completion bash >/usr/local/etc/bash_completion.d/velero
+    ```
+
+    If you installed Velero via Homebrew, the completion script is already installed and no further action is needed.
+  </Tab>
+  <Tab title="Zsh">
+    Add to your `~/.zshrc`:
+
+    ```zsh
+    source <(velero completion zsh)
+    ```
+
+    If you have an alias for velero:
+
+    ```zsh
+    echo 'alias v=velero' >>~/.zshrc
+    echo 'complete -F __start_velero v' >>~/.zshrc
+    ```
+
+    If you see `complete:13: command not found: compdef`, add the following at the top of your `~/.zshrc`:
+
+    ```zsh
+    autoload -Uz compinit
+    compinit
+    ```
+  </Tab>
+</Tabs>

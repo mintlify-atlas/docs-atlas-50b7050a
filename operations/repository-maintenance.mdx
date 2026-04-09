@@ -1,0 +1,250 @@
+---
+title: "Repository Maintenance"
+description: "Understand how Velero runs backup repository maintenance jobs, configure resource limits and scheduling, and monitor maintenance history."
+---
+
+Velero stores file system backup data in backup repositories — either Kopia or Restic repositories, depending on your uploader configuration. These repositories require periodic maintenance to prune obsolete data, compact indexes, and check integrity.
+
+## How maintenance works
+
+Since Velero v1.14, repository maintenance runs as independent Kubernetes Jobs in the Velero installation namespace, rather than inside the Velero server pod. This decoupling prevents maintenance operations from consuming the server's resources during active backup or restore operations, which previously caused OOM kills of the Velero server pod in some environments.
+
+Each maintenance job:
+- Runs independently per `BackupRepository`
+- Inherits log level and format from the Velero server
+- Inherits tolerations, nodeSelector, service account, image, environment variables, cloud credentials, and `priorityClassName` from the Velero deployment
+- Does **not** run for backup storage locations marked as `readOnly`
+
+<Note>
+Maintenance jobs do NOT run for backup repositories whose backup storage location is set as `readOnly`.
+</Note>
+
+## Maintenance frequency
+
+<Tabs>
+  <Tab title="Kopia">
+    Default maintenance frequency: **1 hour**
+
+    Customize at install time:
+
+    ```bash
+    velero install --default-repo-maintain-frequency 2h
+    ```
+  </Tab>
+  <Tab title="Restic">
+    Default maintenance frequency: **168 hours (7 days)**
+
+    Customize at install time:
+
+    ```bash
+    velero install --default-repo-maintain-frequency 48h
+    ```
+  </Tab>
+</Tabs>
+
+For per-repository full maintenance interval customization, refer to the backup repository configuration documentation.
+
+## Configuring maintenance jobs
+
+Since Velero v1.15, maintenance job configuration (resources, node affinity, job retention) is managed through a dedicated ConfigMap referenced by the `--repo-maintenance-job-configmap` server parameter.
+
+<Note>
+The older server parameters `--maintenance-job-cpu-request`, `--maintenance-job-mem-request`, `--maintenance-job-cpu-limit`, `--maintenance-job-mem-limit`, and `--keep-latest-maintenance-jobs` introduced in v1.14 are deprecated and will be removed in v1.17. Use the ConfigMap approach instead.
+</Note>
+
+Specify the ConfigMap name at install time:
+
+```bash
+velero install --repo-maintenance-job-configmap=<ConfigMap-Name>
+```
+
+## ConfigMap structure
+
+The ConfigMap contains a map of keys, where each key identifies either a global default or a specific `BackupRepository`.
+
+**Key formats:**
+- `global` — applies to all repositories that do not have a specific key
+- `<volumeNamespace>-<backupStorageLocation>-<repositoryType>` — applies to a specific repository
+
+For example, a `BackupRepository` with the following metadata:
+
+```yaml
+apiVersion: velero.io/v1
+kind: BackupRepository
+metadata:
+  labels:
+    velero.io/repository-type: kopia
+    velero.io/storage-location: default
+    velero.io/volume-namespace: test
+  name: test-default-kopia-kgt6n
+  namespace: velero
+spec:
+  backupStorageLocation: default
+  maintenanceFrequency: 1h0m0s
+  repositoryType: kopia
+  volumeNamespace: test
+```
+
+...would match the key `test-default-kopia`.
+
+## Example ConfigMap
+
+This example sets global resource limits and node affinity, and overrides resources for a specific repository:
+
+```bash
+cat <<EOF > repo-maintenance-job-config.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: repo-maintenance-job-config
+  namespace: velero
+data:
+  global: |
+    {
+      "podResources": {
+        "cpuRequest": "100m",
+        "cpuLimit": "200m",
+        "memoryRequest": "100Mi",
+        "memoryLimit": "200Mi",
+        "ephemeralStorageRequest": "5Gi",
+        "ephemeralStorageLimit": "10Gi"
+      },
+      "keepLatestMaintenanceJobs": 1,
+      "loadAffinity": [
+        {
+          "nodeSelector": {
+            "matchExpressions": [
+              {
+                "key": "topology.kubernetes.io/zone",
+                "operator": "In",
+                "values": [
+                  "us-central1-a",
+                  "us-central1-b",
+                  "us-central1-c"
+                ]
+              }
+            ]
+          }
+        }
+      ]
+    }
+  kibishii-default-kopia: |
+    {
+      "podResources": {
+        "cpuRequest": "200m",
+        "cpuLimit": "400m",
+        "memoryRequest": "200Mi",
+        "memoryLimit": "400Mi",
+        "ephemeralStorageRequest": "5Gi",
+        "ephemeralStorageLimit": "10Gi"
+      },
+      "keepLatestMaintenanceJobs": 2
+    }
+EOF
+```
+
+Apply the ConfigMap:
+
+```bash
+kubectl apply -f repo-maintenance-job-config.yaml
+```
+
+In this example:
+- All repositories default to 100m–200m CPU and 100–200 Mi memory.
+- Maintenance jobs are scheduled only on nodes in `us-central1-a`, `us-central1-b`, or `us-central1-c`.
+- The `kibishii-default-kopia` repository uses doubled resource limits and retains 2 recent jobs.
+
+<Note>
+Although `loadAffinity` is defined as an array, Velero currently uses only the first element.
+</Note>
+
+## Priority class configuration
+
+You can assign a Kubernetes PriorityClass to all maintenance jobs via the `global` configuration section:
+
+```json
+{
+    "global": {
+        "priorityClassName": "low-priority",
+        "podResources": {
+            "cpuRequest": "100m",
+            "memoryRequest": "128Mi"
+        }
+    }
+}
+```
+
+<Note>
+Priority class configuration is only read from the `global` section. All maintenance jobs use the same priority class regardless of which repository they maintain.
+</Note>
+
+## Job retention
+
+Velero retains a configurable number of completed maintenance jobs per repository. The default is 3.
+
+Override at install time:
+
+```bash
+velero install --keep-latest-maintenance-jobs 5
+```
+
+Or in the ConfigMap using `keepLatestMaintenanceJobs` per repository key, as shown in the example above.
+
+## Labels and annotations
+
+Maintenance jobs inherit most configuration from the Velero deployment, but labels and annotations are handled selectively.
+
+**Labels added automatically:**
+- `velero.io/repo-name: <repository-name>` — identifies which repository the job maintains
+
+**Labels inherited from Velero deployment (predefined allowlist only):**
+- `azure.workload.identity/use`
+
+**Annotations inherited from Velero deployment (predefined allowlist only):**
+- `iam.amazonaws.com/role`
+
+All other labels and annotations from the Velero deployment are not propagated to maintenance jobs. This is intentional — only labels and annotations required by cloud provider identity systems are forwarded.
+
+## Viewing maintenance history
+
+Describe a `BackupRepository` resource to see recent maintenance history:
+
+```bash
+kubectl describe backuprepository <name> -n velero
+```
+
+The status section shows:
+
+```text
+Status:
+  Last Maintenance Time:  <timestamp>
+  Recent Maintenance:
+    Complete Timestamp:  <timestamp>
+    Result:              Succeeded
+    Start Timestamp:     <timestamp>
+    Complete Timestamp:  <timestamp>
+    Result:              Succeeded
+    Start Timestamp:     <timestamp>
+    Message:             <error message>
+    Result:              Failed
+    Start Timestamp:     <timestamp>
+```
+
+- `Last Maintenance Time` — the timestamp of the most recent successful maintenance run
+- `Recent Maintenance` — the last 3 maintenance job results, including start time, result (`Succeeded` or `Failed`), completion time (on success), and error message (on failure)
+
+## Monitoring maintenance jobs
+
+List current maintenance jobs in the Velero namespace:
+
+```bash
+kubectl get jobs -n velero -l velero.io/repo-name
+```
+
+View logs for a specific maintenance job:
+
+```bash
+kubectl logs job/<job-name> -n velero
+```
+
+Maintenance jobs inherit the Velero server's log level. If the Velero server is running with `--log-level=debug`, maintenance jobs will also produce debug-level output.

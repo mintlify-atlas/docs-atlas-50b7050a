@@ -1,97 +1,94 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Velero Documentation"
+description: "Back up, restore, and migrate Kubernetes cluster resources and persistent volumes."
 ---
 
-## Setting up
+Velero is an open-source tool that gives you tools to back up and restore your Kubernetes cluster resources and persistent volumes. Run Velero with any public cloud platform or on-premises environment to protect against data loss, simplify cluster migrations, and replicate production environments.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quick Start" icon="rocket" href="/quickstart">
+    Install Velero and take your first backup in minutes
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="How Velero Works" icon="gears" href="/how-velero-works">
+    Understand backups, restores, and the Velero architecture
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Installation Guide" icon="download" href="/install/basic-install">
+    Install and configure Velero on your Kubernetes cluster
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Supported Providers" icon="cloud" href="/install/supported-providers">
+    Browse plugins for AWS, GCP, Azure, and more
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What you can do with Velero
 
-Everything you need to create world-class documentation.
+<CardGroup cols={3}>
+  <Card title="Disaster Recovery" icon="shield-halved">
+    Take on-demand and scheduled backups of your entire cluster or specific namespaces, and restore quickly after data loss
+  </Card>
+  <Card title="Cluster Migration" icon="arrows-rotate">
+    Move workloads between clusters, cloud providers, or Kubernetes versions with full resource and volume portability
+  </Card>
+  <Card title="Environment Replication" icon="copy">
+    Snapshot production state and restore it to development or staging clusters for testing and debugging
+  </Card>
+</CardGroup>
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
-  </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
-  </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
-  </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+## Get started in 4 steps
 
-## Need inspiration?
+<Steps>
+  <Step title="Install the Velero CLI">
+    Download the Velero CLI for your platform using Homebrew, Chocolatey, or directly from GitHub releases.
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+    ```bash
+    brew install velero
+    ```
+  </Step>
+  <Step title="Choose a storage provider">
+    Select a [supported storage provider](/install/supported-providers) for your object store (AWS S3, GCS, Azure Blob) and configure the appropriate plugin.
+  </Step>
+  <Step title="Install the Velero server">
+    Deploy Velero to your cluster using the CLI or Helm chart, specifying your storage provider plugin and credentials.
+
+    ```bash
+    velero install \
+      --provider aws \
+      --plugins velero/velero-plugin-for-aws:v1.10.0 \
+      --bucket my-velero-bucket \
+      --backup-location-config region=us-east-1 \
+      --snapshot-location-config region=us-east-1 \
+      --secret-file ./credentials-velero
+    ```
+  </Step>
+  <Step title="Take your first backup">
+    Create a backup of a namespace and verify it completed successfully.
+
+    ```bash
+    velero backup create my-first-backup --include-namespaces my-app
+    velero backup describe my-first-backup
+    ```
+  </Step>
+</Steps>
+
+## Explore the documentation
+
+<CardGroup cols={2}>
+  <Card title="Backup Reference" icon="database" href="/backups/backup-reference">
+    Full reference for backup options, filters, hooks, and scheduling
+  </Card>
+  <Card title="Restore Reference" icon="rotate-left" href="/restores/restore-reference">
+    Restore workflows, namespace remapping, and resource modifiers
+  </Card>
+  <Card title="Storage Locations" icon="hard-drive" href="/storage/locations">
+    Configure backup storage locations and volume snapshot locations
+  </Card>
+  <Card title="Plugin System" icon="plug" href="/plugins/overview">
+    Extend Velero with custom object store and volume snapshot plugins
+  </Card>
+  <Card title="File System Backup" icon="folder-open" href="/storage/file-system-backup">
+    Back up volumes using Kopia for storage-agnostic data protection
+  </Card>
+  <Card title="Troubleshooting" icon="wrench" href="/operations/troubleshooting">
+    Debug common issues and generate diagnostic bundles
+  </Card>
+</CardGroup>

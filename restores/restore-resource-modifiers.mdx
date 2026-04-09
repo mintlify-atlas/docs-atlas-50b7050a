@@ -1,0 +1,288 @@
+---
+title: "Resource modifiers"
+description: "Patch Kubernetes resources at restore time using JSON Patch, JSON Merge Patch, or Strategic Merge Patch rules stored in a ConfigMap."
+---
+
+Resource modifiers let you transform Kubernetes resources before they are applied to the target cluster during a restore. You define patch rules in a ConfigMap, and Velero applies them to matching resources as part of the restore workflow.
+
+Common use cases include changing storage classes, updating image registries, removing annotations, or adjusting replica counts when restoring to a different environment.
+
+## How resource modifiers work
+
+<Steps>
+  <Step title="Create the modifier ConfigMap">
+    Write a YAML file defining your modifier rules, then create a ConfigMap in the Velero namespace from it:
+
+    ```bash
+    kubectl create cm <configmap-name> --from-file <modifier-rules.yaml> -n velero
+    ```
+  </Step>
+  <Step title="Reference the ConfigMap in the restore">
+    Pass the ConfigMap name to `velero restore create`:
+
+    ```bash
+    velero restore create --from-backup <backup-name> \
+      --resource-modifier-configmap <configmap-name>
+    ```
+
+    Velero applies the modifier rules to all matching resources during this restore.
+  </Step>
+</Steps>
+
+## ConfigMap structure
+
+The ConfigMap holds one key whose value is a YAML document with the following top-level fields:
+
+```yaml
+version: v1
+resourceModifierRules:
+  - conditions:
+      groupResource: <resource-type>
+      resourceNameRegex: "<regex>"
+      namespaces:
+        - <namespace>
+      labelSelector:
+        matchLabels:
+          <key>: <value>
+      matches:
+        - path: "<json-pointer>"
+          value: "<expected-value>"
+    patches:
+      - operation: <op>
+        path: <json-pointer>
+        value: <value>
+    mergePatches:
+      - patchData: |
+          { ... }
+    strategicPatches:
+      - patchData: |
+          { ... }
+```
+
+### Conditions fields
+
+| Field | Description |
+|---|---|
+| `groupResource` | The resource type to match, in `resource.group` format (e.g., `persistentvolumeclaims`, `deployments.apps`). Supports wildcards: `*.apps` matches all resources in the `apps` group; `*.*` matches everything. |
+| `resourceNameRegex` | Regular expression matched against the resource name. |
+| `namespaces` | List of namespaces to match. This is the **original backup namespace**, not the restore target namespace. |
+| `labelSelector` | Standard Kubernetes label selector to filter resources. |
+| `matches` | List of `{path, value}` pairs. The patch is applied only when all listed paths match the specified values in the resource. |
+
+<Note>
+`namespaces` in conditions refers to the namespace the resource was backed up from, not the namespace it will be restored into.
+</Note>
+
+Multiple `resourceModifierRules` entries are applied in order. Multiple `patches` within a single rule are applied in order, and later patches for the same path override earlier ones.
+
+## JSON Patch
+
+JSON Patch ([RFC 6902](https://datatracker.ietf.org/doc/html/rfc6902)) supports the following operations:
+
+| Operation | Description |
+|---|---|
+| `add` | Add a value at the given path. |
+| `remove` | Remove the value at the given path. |
+| `replace` | Replace the value at the given path. |
+| `move` | Move a value from one path to another. |
+| `copy` | Copy a value from one path to another. |
+| `test` | Assert that the value at the given path equals the expected value. If the test fails, no subsequent patches in the same rule are applied. |
+
+### Basic example — replace storage class and remove a label
+
+```yaml
+version: v1
+resourceModifierRules:
+  - conditions:
+      groupResource: persistentvolumeclaims
+      resourceNameRegex: "^mysql.*$"
+      namespaces:
+        - bar
+        - foo
+      labelSelector:
+        matchLabels:
+          foo: bar
+    patches:
+      - operation: replace
+        path: "/spec/storageClassName"
+        value: "premium"
+      - operation: remove
+        path: "/metadata/labels/test"
+```
+
+This rule applies to PVCs in namespaces `bar` and `foo` whose names start with `mysql` and carry the label `foo: bar`. It changes the storage class to `premium` and removes the `test` label.
+
+### Conditional patch with test operation
+
+Use `test` to make subsequent patches conditional on the current value of a field:
+
+```yaml
+version: v1
+resourceModifierRules:
+  - conditions:
+      groupResource: persistentvolumeclaims
+      resourceNameRegex: ".*"
+      namespaces:
+        - bar
+        - foo
+    patches:
+      - operation: test
+        path: "/spec/storageClassName"
+        value: "premium"
+      - operation: replace
+        path: "/spec/storageClassName"
+        value: "standard"
+```
+
+The `replace` operation only runs if `storageClassName` is currently `"premium"`. If the `test` fails, the replace is skipped.
+
+### Add and copy operations
+
+JSON Patch paths use array indices for list elements. Use escaped YAML to pass complex values:
+
+```yaml
+version: v1
+resourceModifierRules:
+  - conditions:
+      groupResource: deployments.apps
+      resourceNameRegex: "^test-.*$"
+      namespaces:
+        - bar
+        - foo
+    patches:
+      - operation: add
+        path: "/spec/template/spec/containers/0"
+        value: '{"name": "nginx", "image": "nginx:1.14.2", "ports": [{"containerPort": 80}]}'
+      - operation: copy
+        from: "/spec/template/spec/containers/0"
+        path: "/spec/template/spec/containers/1"
+```
+
+<Tip>
+Before writing your resource modifier YAML, test patches with `kubectl patch`. The same JSON Patch operations work identically:
+
+```bash
+kubectl patch pod valid-pod --type='json' \
+  -p='[{"op": "replace", "path": "/spec/containers/0/image", "value": "new-image"}]'
+```
+</Tip>
+
+## JSON Merge Patch
+
+JSON Merge Patch ([RFC 7396](https://datatracker.ietf.org/doc/html/rfc7396)) merges a partial JSON document into the resource. Setting a field to `null` removes it.
+
+```yaml
+version: v1
+resourceModifierRules:
+  - conditions:
+      groupResource: pods
+      namespaces:
+        - ns1
+    mergePatches:
+      - patchData: |
+          {
+            "metadata": {
+              "annotations": {
+                "foo": null
+              }
+            }
+          }
+```
+
+This removes the `foo` annotation from all pods in namespace `ns1`. Both JSON and YAML formats are accepted for `patchData`.
+
+## Strategic Merge Patch
+
+Strategic Merge Patch uses Kubernetes-aware merging that understands list merge keys (like `name` on container specs), rather than replacing lists wholesale.
+
+```yaml
+version: v1
+resourceModifierRules:
+  - conditions:
+      groupResource: pods
+      resourceNameRegex: "^my-pod$"
+      namespaces:
+        - ns1
+    strategicPatches:
+      - patchData: |
+          {
+            "spec": {
+              "containers": [
+                {
+                  "name": "nginx",
+                  "image": "repo2/nginx"
+                }
+              ]
+            }
+          }
+```
+
+This updates the `image` of the container named `nginx` in `my-pod` in namespace `ns1`, without affecting other containers in the pod. Both JSON and YAML formats are accepted for `patchData`.
+
+## Conditional patches using matches
+
+The `matches` field in conditions allows content-based filtering independent of the resource's name or namespace. A patch is only applied if all `matches` entries are satisfied:
+
+```yaml
+version: v1
+resourceModifierRules:
+  - conditions:
+      groupResource: persistentvolumeclaims
+      matches:
+        - path: "/spec/storageClassName"
+          value: "premium"
+    mergePatches:
+      - patchData: |
+          {
+            "metadata": {
+              "annotations": {
+                "foo": null
+              }
+            }
+          }
+```
+
+This removes the `foo` annotation from every PVC in any namespace that has `storageClassName: premium`. Multiple entries in `matches` are combined with AND logic — all must match for the patch to apply.
+
+## Wildcard groupResource
+
+You can use wildcards in `groupResource` to broaden the scope of a rule:
+
+| Pattern | Matches |
+|---|---|
+| `persistentvolumeclaims` | PVCs in the core API group |
+| `*.apps` | All resources in the `apps` group |
+| `*` | All resources in the core group |
+| `*.*` | All resources in all groups |
+
+When `*.groupName` is combined with `namespaces`, the rule applies to all namespaced resources in that group within the specified namespaces, and also to all cluster-scoped resources in that group.
+
+## Multiple rules
+
+You can define multiple rules in a single ConfigMap. Rules are applied in order:
+
+```yaml
+version: v1
+resourceModifierRules:
+  - conditions:
+      groupResource: persistentvolumeclaims
+      namespaces:
+        - production
+    patches:
+      - operation: replace
+        path: "/spec/storageClassName"
+        value: "fast-ssd"
+  - conditions:
+      groupResource: deployments.apps
+      namespaces:
+        - production
+    mergePatches:
+      - patchData: |
+          {
+            "spec": {
+              "replicas": 1
+            }
+          }
+```
+
+This applies a storage class change to all PVCs in `production`, then sets all deployments in `production` to 1 replica — useful when restoring to a staging environment from a production backup.

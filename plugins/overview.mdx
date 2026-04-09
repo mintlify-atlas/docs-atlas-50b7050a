@@ -1,0 +1,177 @@
+---
+title: "Plugin System Overview"
+description: "How Velero's plugin architecture works, the types of plugins available, and how to manage plugins using the Velero CLI."
+---
+
+Velero uses a plugin architecture that allows storage providers, teams, and individuals to extend backup and restore functionality without modifying the core Velero binary. Plugins are distributed as container images and loaded at runtime via an init container model.
+
+## How the Plugin Architecture Works
+
+Velero plugins run as separate processes that communicate with the Velero server over gRPC (using [HashiCorp's go-plugin](https://github.com/hashicorp/go-plugin) framework). The plugin binary is not embedded in the Velero server image. Instead:
+
+<Steps>
+  <Step title="Plugin image added as an init container">
+    When Velero is installed or a plugin is added, the plugin container image is registered as an init container on the Velero server pod.
+  </Step>
+  <Step title="Binary copied to shared volume">
+    The init container runs, copies its plugin binary into a shared `emptyDir` volume mounted at `/target`, and then exits.
+  </Step>
+  <Step title="Velero server discovers and loads the binary">
+    On startup, the Velero server recursively scans the plugin directory, finds the binary, and launches it as a child process over gRPC. The plugin process stays running for the lifetime of the Velero server.
+  </Step>
+  <Step title="Plugins invoked during operations">
+    When a backup or restore runs, Velero calls the appropriate plugin methods over the gRPC connection. The plugin process handles the request and returns results to the Velero server.
+  </Step>
+</Steps>
+
+A single plugin binary may implement multiple plugin kinds. Multiple plugin binaries (from different images) can be loaded simultaneously.
+
+<Note>
+Plugin binaries are discovered by recursively reading a directory with no guaranteed ordering. Therefore, no ordering guarantees exist for when item action plugins are invoked relative to one another across different binaries.
+</Note>
+
+## Plugin Types
+
+Velero supports the following plugin kinds:
+
+<CardGroup cols={2}>
+  <Card title="ObjectStore" icon="database">
+    Persists and retrieves backup tarballs, backup logs, and restore logs to and from object storage (e.g., S3, GCS, Azure Blob). Required for any backup storage location.
+  </Card>
+  <Card title="VolumeSnapshotter" icon="camera">
+    Creates volume snapshots of PersistentVolumes during backup and restores volumes from snapshots during restore. Used with cloud-provider disk APIs.
+  </Card>
+  <Card title="BackupItemAction" icon="arrow-right-from-bracket">
+    Executes arbitrary logic for each individual Kubernetes resource item as it is being backed up. Can mutate items, add related items, or initiate asynchronous operations.
+  </Card>
+  <Card title="RestoreItemAction" icon="arrow-right-to-bracket">
+    Executes arbitrary logic for each individual item as it is being restored into the cluster. Can mutate items, skip items, or trigger async operations.
+  </Card>
+  <Card title="DeleteItemAction" icon="trash">
+    Executes custom cleanup logic for individual items within a backup prior to deleting that backup. Useful for cleaning up cloud resources tied to backup data.
+  </Card>
+  <Card title="ItemBlockAction" icon="layer-group">
+    Determines which items should be backed up together in the same "block" to optimize backup grouping and ordering.
+  </Card>
+</CardGroup>
+
+## Plugin Naming Convention
+
+Every plugin is identified by a fully-qualified name in the format `<prefix>/<name>`.
+
+<Warning>
+Do not use `velero.io` as the prefix for a plugin that is not officially maintained by the Velero team. The prefix should identify the entity or organization developing the plugin.
+</Warning>
+
+The full plugin name is used as the value for the `provider` field in `BackupStorageLocation` and `VolumeSnapshotLocation` resources:
+
+```yaml
+apiVersion: velero.io/v1
+kind: BackupStorageLocation
+spec:
+  provider: oracle.io/oracle
+```
+
+```yaml
+apiVersion: velero.io/v1
+kind: VolumeSnapshotLocation
+spec:
+  provider: oracle.io/oracle
+```
+
+Plugin names must conform to these rules:
+- Exactly two parts separated by `/`: `<prefix>/<name>`
+- Neither part may be empty
+- The prefix must be a valid DNS subdomain name
+- The combination of prefix and name must be unique across all registered plugins
+
+**Valid examples:**
+
+```
+example.io/azure
+1.2.3.4/5678
+example-with-dash.io/azure
+```
+
+## Managing Plugins with the Velero CLI
+
+### Adding a Plugin
+
+Use `velero plugin add` to add a plugin image to the Velero deployment. The plugin image is added as an init container, and the Velero pod restarts to load it.
+
+```bash
+velero plugin add <registry/image:version>
+```
+
+**Example using the AWS plugin:**
+
+```bash
+velero plugin add velero/velero-plugin-for-aws:v1.10.0
+```
+
+### Removing a Plugin
+
+Use `velero plugin remove` to remove a plugin image from the Velero deployment.
+
+```bash
+velero plugin remove <registry/image:version>
+```
+
+**Example:**
+
+```bash
+velero plugin remove velero/velero-plugin-for-aws:v1.10.0
+```
+
+### Listing Installed Plugins
+
+```bash
+velero plugin get
+```
+
+## Community Plugin Ecosystem
+
+Anyone can build a Velero plugin for any storage platform without modifying the Velero codebase. The community maintains plugins for many providers.
+
+**Official provider plugins** are listed on the [Supported Providers](https://velero.io/docs/main/supported-providers/) page and include integrations for:
+
+- **AWS** — S3 object storage + EBS volume snapshots
+- **GCP** — Google Cloud Storage + Persistent Disk snapshots
+- **Azure** — Azure Blob Storage + Azure Disk snapshots
+- **vSphere** — vSphere volume snapshots
+
+**Finding community plugins:**
+
+You can discover community plugins by searching the [`velero-plugin` GitHub topic](https://github.com/topics/velero-plugin), which aggregates repositories that have opted in to the topic.
+
+**Publishing a plugin:**
+
+After publishing your plugin repository, open a pull request to add a link to the [Supported Providers](https://velero.io/docs/main/supported-providers/) documentation page. You can also add the `velero-plugin` GitHub topic to your repository for visibility.
+
+## Plugin Logging
+
+Velero provides a structured logger that plugins can use to emit log entries into the main Velero server log or per-backup/restore log files. The `--log-level` flag value from the Velero server process is forwarded to each plugin binary. Enabling `--log-level=debug` on the Velero server also enables debug logging in all loaded plugins.
+
+## Plugin Configuration
+
+Velero uses a ConfigMap-based convention for passing runtime configuration to plugins. Define a ConfigMap in the Velero namespace with the `velero.io/plugin-config: ""` label, plus a label whose key is the fully-qualified plugin name and whose value is the plugin type:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: my-plugin-config
+  namespace: velero
+  labels:
+    velero.io/plugin-config: ""
+    # key = fully-qualified plugin name, value = plugin type
+    example.io/my-plugin: BackupItemAction
+data:
+  some-config-key: some-config-value
+```
+
+The plugin reads this ConfigMap at runtime to fetch its configuration.
+
+## Feature Flags
+
+Velero forwards any enabled feature flags to each plugin binary as a comma-separated list via the `--features` argument. Plugins can parse these flags using the `NewFeatureFlagSet` function and query individual flags with `features.Enabled(<featureName>)`.

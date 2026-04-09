@@ -1,0 +1,136 @@
+---
+title: "Namespace remapping"
+description: "Restore resources into different namespaces using --namespace-mappings, including PV claim references and multi-namespace mappings."
+---
+
+Velero can restore resources into a different namespace than the one they were backed up from. This is useful when restoring to a different environment, testing a restore without overwriting production, or resolving namespace conflicts on the target cluster.
+
+## Basic usage
+
+Use the `--namespace-mappings` flag with `velero restore create`:
+
+```bash
+velero restore create <RESTORE_NAME> \
+  --from-backup <BACKUP_NAME> \
+  --namespace-mappings <source-namespace>:<target-namespace>
+```
+
+Velero creates the target namespace on the cluster if it doesn't already exist.
+
+## Mapping multiple namespaces
+
+Separate multiple mappings with commas:
+
+```bash
+velero restore create <RESTORE_NAME> \
+  --from-backup <BACKUP_NAME> \
+  --namespace-mappings old-ns-1:new-ns-1,old-ns-2:new-ns-2
+```
+
+Any namespace in the backup that is not listed in the mapping is restored into a namespace of the same name.
+
+## Use cases
+
+<AccordionGroup>
+  <Accordion title="Restore to a test namespace without affecting production">
+    Restore a production namespace into a separate test namespace to validate data or test an upgrade without touching live resources:
+
+    ```bash
+    velero restore create test-validation \
+      --from-backup prod-daily \
+      --namespace-mappings production:production-test
+    ```
+  </Accordion>
+  <Accordion title="Restore across environments">
+    Restore a backup from a staging cluster into a different namespace on a production cluster:
+
+    ```bash
+    velero restore create staging-to-prod \
+      --from-backup staging-backup \
+      --namespace-mappings staging-app:prod-app
+    ```
+  </Accordion>
+  <Accordion title="Avoid conflicts with existing namespaces">
+    If the original namespace already exists and contains data you want to preserve, map the restore to a new namespace to avoid overwriting anything:
+
+    ```bash
+    velero restore create safe-restore \
+      --from-backup app-backup \
+      --namespace-mappings app:app-restored-20260409
+    ```
+  </Accordion>
+  <Accordion title="Consolidate multiple namespaces into one">
+    Map several source namespaces to the same target namespace:
+
+    ```bash
+    velero restore create merge-restore \
+      --from-backup multi-ns-backup \
+      --namespace-mappings team-a:shared-ns,team-b:shared-ns
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## What gets remapped
+
+When you specify a namespace mapping, Velero updates namespace references throughout the restored resources:
+
+- **Resource namespace**: All resources are created in the target namespace instead of the original one.
+- **PersistentVolume claim references**: PV objects have a `spec.claimRef.namespace` field that references the namespace of their bound PVC. Velero updates this field to the remapped namespace so the PV correctly references the restored PVC.
+
+For example, if you map `old-ns-1` to `new-ns-1`, any PV that was bound to a PVC in `old-ns-1` will have its `spec.claimRef.namespace` updated to `new-ns-1` in the restored object.
+
+### PV rename behavior
+
+When namespace remapping is active, Velero may also rename PVs. If a PV already exists on the target cluster **and** its claim namespace is being remapped, Velero creates the PV under a new name using the format `velero-clone-<uuid>`. The original name is preserved in the `velero.io/original-pv-name` annotation on the restored PV.
+
+See [Persistent volume rename](/restores/restore-reference#persistent-volume-rename) for full details.
+
+## What does not change
+
+Namespace remapping does not automatically update:
+
+- **References inside application configs**: If your application reads its own namespace from a ConfigMap, environment variable, or hardcoded config file, those values are not updated by Velero.
+- **Cross-namespace references**: If one resource in namespace A references a resource in namespace B by name, and you only remap namespace A, the reference to namespace B is not updated.
+- **ClusterRoleBindings and other cluster-scoped resources**: If these reference the original namespace by name (e.g., in a subject or roleRef), Velero does not update those references.
+
+<Warning>
+After a namespace remap, verify that application configurations referencing the original namespace name are updated as needed. Velero only updates the Kubernetes resource metadata — it cannot rewrite configuration data inside Secrets, ConfigMaps, or container environment variables.
+</Warning>
+
+## In-spec namespace mapping
+
+You can also define namespace mappings directly in the `Restore` resource spec using the `namespaceMapping` field:
+
+```yaml
+apiVersion: velero.io/v1
+kind: Restore
+metadata:
+  name: my-restore
+  namespace: velero
+spec:
+  backupName: my-backup
+  namespaceMapping:
+    old-ns-1: new-ns-1
+    old-ns-2: new-ns-2
+```
+
+This is equivalent to passing `--namespace-mappings old-ns-1:new-ns-1,old-ns-2:new-ns-2` on the CLI.
+
+## Combining with other restore flags
+
+Namespace remapping can be combined with other restore options:
+
+```bash
+# Remap namespace and filter to specific resources
+velero restore create \
+  --from-backup app-backup \
+  --namespace-mappings app-prod:app-staging \
+  --include-resources deployments,services,configmaps \
+  --existing-resource-policy=update
+
+# Remap namespace and apply resource modifiers
+velero restore create \
+  --from-backup app-backup \
+  --namespace-mappings app-prod:app-staging \
+  --resource-modifier-configmap staging-modifiers
+```

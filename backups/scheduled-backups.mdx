@@ -1,0 +1,269 @@
+---
+title: "Scheduled Backups"
+description: "Create recurring backups using cron expressions, manage schedule lifecycle with pause and unpause, and trigger ad-hoc backups from schedule templates."
+---
+
+The `velero schedule` command lets you define automated, recurring backups using standard cron expressions. Each backup created by a schedule is named `<SCHEDULE_NAME>-<TIMESTAMP>` where `<TIMESTAMP>` is formatted as `YYYYMMDDhhmmss`.
+
+---
+
+## Creating a Schedule
+
+```bash
+velero schedule create <NAME> --schedule="<CRON_EXPRESSION>" [flags]
+```
+
+The `--schedule` flag is required and uses standard cron notation in UTC time.
+
+### Cron expression format
+
+```
+# ┌───────────── minute (0 - 59)
+# │ ┌───────────── hour (0 - 23)
+# │ │ ┌───────────── day of the month (1 - 31)
+# │ │ │ ┌───────────── month (1 - 12)
+# │ │ │ │ ┌───────────── day of the week (0 - 6) (Sunday to Saturday;
+# │ │ │ │ │                                   7 is also Sunday on some systems)
+# │ │ │ │ │
+# * * * * *
+```
+
+| Position | Period | Acceptable Values |
+|----------|--------|-------------------|
+| 1 | Minute | 0–59, `*` |
+| 2 | Hour | 0–23, `*` |
+| 3 | Day of Month | 1–31, `*` |
+| 4 | Month | 1–12, `*` |
+| 5 | Day of Week | 0–6, `*` |
+
+### Examples
+
+<CodeGroup>
+
+```bash Every 6 hours
+velero schedule create every-6h --schedule="0 */6 * * *"
+```
+
+```bash Every 6 hours (@every notation)
+velero schedule create every-6h --schedule="@every 6h"
+```
+
+```bash Daily at 3am (UTC)
+velero schedule create daily-3am --schedule="0 3 * * *"
+```
+
+```bash Daily namespace backup
+velero schedule create daily-web --schedule="@every 24h" --include-namespaces web
+```
+
+```bash Weekly with 90-day retention
+velero schedule create weekly-backup --schedule="@every 168h" --ttl 2160h0m0s
+```
+
+</CodeGroup>
+
+The `@every <duration>` shorthand supports combinations of hours (`h`), minutes (`m`), and seconds (`s`). For example: `@every 2h30m`.
+
+<Note>
+A newly created schedule does **not** trigger a backup immediately. The first backup runs at the next scheduled time. To trigger a backup right away, use `velero backup create --from-schedule`.
+</Note>
+
+---
+
+## Time Zone Specification
+
+By default, cron expressions are evaluated in UTC. You can specify a time zone using the `CRON_TZ=<timezone>` prefix to avoid ambiguity during daylight saving time transitions.
+
+```bash
+# Run at 3am Eastern Time every day
+velero schedule create daily-et \
+  --schedule="CRON_TZ=America/New_York 0 3 * * *"
+
+# Run at 3am Shanghai time every day
+velero schedule create daily-cst \
+  --schedule="CRON_TZ=Asia/Shanghai 0 3 * * *"
+```
+
+<Warning>
+Backups scheduled during a daylight-saving leap-ahead transition (the "spring forward" hour) will **not** run for that occurrence.
+</Warning>
+
+Supported timezone names follow the [IANA Time Zone Database](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones#List) `TZ identifier` column.
+
+---
+
+## Schedule Naming Convention
+
+Backups created by a schedule are automatically named:
+
+```
+<SCHEDULE_NAME>-<TIMESTAMP>
+```
+
+where `<TIMESTAMP>` uses the format `YYYYMMDDhhmmss`.
+
+For example, a schedule named `daily-backup` running on April 9, 2026 at 03:00:00 UTC produces:
+
+```
+daily-backup-20260409030000
+```
+
+---
+
+## Triggering an Ad-hoc Backup from a Schedule
+
+You can immediately trigger a backup using an existing schedule as its template:
+
+```bash
+velero backup create --from-schedule <SCHEDULE_NAME>
+```
+
+This creates a one-time backup using the schedule's configuration but does not affect the schedule's regular cadence. The next scheduled backup still runs at its normal time.
+
+---
+
+## Pausing and Unpausing Schedules
+
+Pausing a schedule prevents new backups from being triggered while preserving the schedule definition.
+
+<Steps>
+  <Step title="Pause a schedule">
+    ```bash
+    # Pause a single schedule
+    velero schedule pause schedule-1
+
+    # Pause multiple schedules
+    velero schedule pause schedule-1 schedule-2
+
+    # Pause all schedules with a label
+    velero schedule pause --selector foo=bar
+
+    # Pause all schedules
+    velero schedule pause --all
+    ```
+  </Step>
+  <Step title="Unpause a schedule">
+    ```bash
+    # Unpause a single schedule
+    velero schedule unpause schedule-1
+
+    # Unpause multiple schedules
+    velero schedule unpause schedule-1 schedule-2
+
+    # Unpause all schedules with a label
+    velero schedule unpause --selector foo=bar
+
+    # Unpause all schedules
+    velero schedule unpause --all
+    ```
+  </Step>
+</Steps>
+
+You can also create a schedule in a paused state:
+
+```bash
+velero schedule create my-schedule --schedule="0 3 * * *" --paused
+```
+
+---
+
+## Listing and Describing Schedules
+
+```bash
+# List all schedules
+velero schedule get
+
+# Describe a specific schedule in detail
+velero schedule describe <SCHEDULE_NAME>
+```
+
+The schedule status has three possible phases:
+
+| Phase | Description |
+|-------|-------------|
+| `New` | Schedule has been created but not yet processed by the controller |
+| `Enabled` | Schedule is validated and actively triggering backups |
+| `FailedValidation` | Schedule failed validation and will not trigger backups |
+
+---
+
+## Deleting Schedules
+
+```bash
+velero schedule delete <SCHEDULE_NAME>
+```
+
+Deleting a schedule does not delete previously created backups. Those must be removed separately using `velero backup delete`.
+
+---
+
+## Owner References
+
+By default, backups created by a schedule are independent of the schedule object. You can optionally configure the schedule to be set as the owner of its backups:
+
+```bash
+velero schedule create my-schedule \
+  --schedule="0 3 * * *" \
+  --use-owner-references-in-backup
+```
+
+<Warning>
+When `--use-owner-references-in-backup` is enabled, deleting the schedule causes Kubernetes garbage collection to delete the associated **Backup custom resources** (but not the underlying backup data in object storage). Velero will then re-sync the backups from object storage, creating a conflict loop between the GC controller and Velero.
+
+Avoid this option if there is any chance the schedule will be deleted while its backups are still needed. See [issue #4093](https://github.com/vmware-tanzu/velero/issues/4093) for details.
+</Warning>
+
+### GitOps considerations
+
+When managing Velero schedules via GitOps tools like ArgoCD, day-2 backups generated by the schedule may be pruned as "out-of-sync" resources.
+
+<Accordion title="ArgoCD: prevent backup pruning with annotations">
+
+Add these annotations to the `Schedule` object to prevent ArgoCD from syncing or deleting it and its generated backups:
+
+```yaml
+annotations:
+  argocd.argoproj.io/compare-options: IgnoreExtraneous
+  argocd.argoproj.io/sync-options: Delete=false,Prune=false
+```
+
+Note: with this approach, you must manually delete the schedule when removing it from the GitOps manifest.
+
+</Accordion>
+
+<Accordion title="ArgoCD Operator: exclude Velero resources via resourceExclusions">
+
+If ArgoCD is deployed via ArgoCD Operator, use `resourceExclusions` to prevent ArgoCD from managing `Backup` and `Restore` objects:
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: ArgoCD
+metadata:
+  name: velero-argocd
+  namespace: velero
+spec:
+  resourceExclusions: |
+    - apiGroups:
+      - velero.io
+      kinds:
+      - Backup
+      - Restore
+      clusters:
+      - "*"
+```
+
+</Accordion>
+
+---
+
+## Schedule Spec Reference
+
+The `Schedule` CRD spec supports all `BackupSpec` fields via `spec.template`, plus schedule-specific fields:
+
+| Field | Description |
+|-------|-------------|
+| `spec.schedule` | Cron expression defining when to run the backup (required) |
+| `spec.template` | Full `BackupSpec` applied to each generated backup |
+| `spec.paused` | If `true`, the schedule will not trigger new backups |
+| `spec.useOwnerReferencesInBackup` | If `true`, generated backups have an owner reference to this schedule |
+| `spec.skipImmediately` | If `true`, skip the first backup when unpausing if it is immediately due |
